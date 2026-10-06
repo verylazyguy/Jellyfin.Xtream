@@ -43,7 +43,9 @@ namespace Jellyfin.Xtream;
 /// <param name="logger">Instance of the <see cref="ILogger"/> interface.</param>
 /// <param name="memoryCache">Instance of the <see cref="IMemoryCache"/> interface.</param>
 /// <param name="xtreamClient">Instance of the <see cref="IXtreamClient"/> interface.</param>
-public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory httpClientFactory, ILogger<LiveTvService> logger, IMemoryCache memoryCache, IXtreamClient xtreamClient) : ILiveTvService, ISupportsDirectStreamProvider
+/// <param name="timerStore">The timer store.</param>
+/// <param name="recordingScheduler">The recording scheduler.</param>
+public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory httpClientFactory, ILogger<LiveTvService> logger, IMemoryCache memoryCache, IXtreamClient xtreamClient, TimerStore timerStore, RecordingScheduler recordingScheduler) : ILiveTvService, ISupportsDirectStreamProvider
 {
     /// <inheritdoc />
     public string Name => "Xtream Live";
@@ -75,49 +77,118 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
     /// <inheritdoc />
     public Task CancelTimerAsync(string timerId, CancellationToken cancellationToken)
     {
-        throw new NotImplementedException();
+        recordingScheduler.CancelRecording(timerId);
+        if (timerStore.TryGetTimer(timerId, out TimerInfo? timer) && timer is not null)
+        {
+            timer.Status = MediaBrowser.Model.LiveTv.RecordingStatus.Cancelled;
+            timerStore.UpsertTimer(timer);
+        }
+
+        timerStore.RemoveTimer(timerId);
+        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
     public Task CreateTimerAsync(TimerInfo info, CancellationToken cancellationToken)
     {
-        throw new NotImplementedException();
+        if (!string.IsNullOrEmpty(info.ProgramId)
+            && timerStore.TryGetTimerByProgramId(info.ProgramId, out TimerInfo? existing)
+            && existing is not null
+            && existing.Status is not MediaBrowser.Model.LiveTv.RecordingStatus.Cancelled
+                and not MediaBrowser.Model.LiveTv.RecordingStatus.Completed
+                and not MediaBrowser.Model.LiveTv.RecordingStatus.Error)
+        {
+            logger.LogInformation("Timer already exists for program {ProgramId} ({TimerId}, {Status})", info.ProgramId, existing.Id, existing.Status);
+            recordingScheduler.NotifyTimersChanged();
+            return Task.CompletedTask;
+        }
+
+        if (string.IsNullOrEmpty(info.Id))
+        {
+            info.Id = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+        }
+
+        if (string.IsNullOrWhiteSpace(info.Name))
+        {
+            info.Name = "Unknown";
+        }
+
+        info.Status = MediaBrowser.Model.LiveTv.RecordingStatus.New;
+        timerStore.UpsertTimer(info);
+        logger.LogInformation("Created timer {TimerId} for {Name} on channel {ChannelId}", info.Id, info.Name, info.ChannelId);
+        recordingScheduler.NotifyTimersChanged();
+        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
     public Task<IEnumerable<TimerInfo>> GetTimersAsync(CancellationToken cancellationToken)
     {
-        return Task.FromResult<IEnumerable<TimerInfo>>(new List<TimerInfo>());
+        recordingScheduler.NotifyTimersChanged();
+        return Task.FromResult<IEnumerable<TimerInfo>>(timerStore.GetTimers());
     }
 
     /// <inheritdoc />
     public Task<IEnumerable<SeriesTimerInfo>> GetSeriesTimersAsync(CancellationToken cancellationToken)
     {
-        return Task.FromResult<IEnumerable<SeriesTimerInfo>>(new List<SeriesTimerInfo>());
+        return Task.FromResult<IEnumerable<SeriesTimerInfo>>(timerStore.GetSeriesTimers());
     }
 
     /// <inheritdoc />
     public Task CreateSeriesTimerAsync(SeriesTimerInfo info, CancellationToken cancellationToken)
     {
-        throw new NotImplementedException();
+        if (string.IsNullOrEmpty(info.Id))
+        {
+            info.Id = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+        }
+
+        timerStore.UpsertSeriesTimer(info);
+        TimerInfo episode = new()
+        {
+            ChannelId = info.ChannelId,
+            EndDate = info.EndDate,
+            Id = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture),
+            Name = info.Name,
+            Overview = info.Overview,
+            PostPaddingSeconds = info.PostPaddingSeconds,
+            PrePaddingSeconds = info.PrePaddingSeconds,
+            ProgramId = info.ProgramId,
+            SeriesTimerId = info.Id,
+            StartDate = info.StartDate,
+            Status = MediaBrowser.Model.LiveTv.RecordingStatus.New,
+        };
+
+        return CreateTimerAsync(episode, cancellationToken);
     }
 
     /// <inheritdoc />
     public Task UpdateSeriesTimerAsync(SeriesTimerInfo info, CancellationToken cancellationToken)
     {
-        throw new NotImplementedException();
+        timerStore.UpsertSeriesTimer(info);
+        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
     public Task UpdateTimerAsync(TimerInfo updatedTimer, CancellationToken cancellationToken)
     {
-        throw new NotImplementedException();
+        timerStore.UpsertTimer(updatedTimer);
+        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
     public Task CancelSeriesTimerAsync(string timerId, CancellationToken cancellationToken)
     {
-        throw new NotImplementedException();
+        foreach (TimerInfo timer in timerStore.GetTimers())
+        {
+            if (string.Equals(timer.SeriesTimerId, timerId, StringComparison.OrdinalIgnoreCase)
+                && timer.Status == MediaBrowser.Model.LiveTv.RecordingStatus.New)
+            {
+                recordingScheduler.CancelRecording(timer.Id);
+                timerStore.RemoveTimer(timer.Id);
+            }
+        }
+
+        timerStore.RemoveSeriesTimer(timerId);
+        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -200,7 +271,7 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
     /// <inheritdoc />
     public Task ResetTuner(string id, CancellationToken cancellationToken)
     {
-        throw new NotImplementedException();
+        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
