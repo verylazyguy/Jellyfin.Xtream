@@ -17,6 +17,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -318,6 +320,17 @@ public partial class StreamService(IXtreamClient xtreamClient)
         StoreBytes(guid, 8, i2);
         StoreBytes(guid, 12, i3);
         return new Guid(guid);
+    }
+
+    /// <summary>
+    /// Gets a stable show identifier for a program title.
+    /// </summary>
+    /// <param name="name">The series or program name.</param>
+    /// <returns>A hex show id.</returns>
+    public static string GetShowId(string name)
+    {
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(name.Trim().ToUpperInvariant()));
+        return Convert.ToHexString(hash.AsSpan(0, 16));
     }
 
     /// <summary>

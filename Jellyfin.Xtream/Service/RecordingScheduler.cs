@@ -282,6 +282,7 @@ public class RecordingScheduler : IDisposable
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             info.RecordingPath = path;
             _timerStore.UpsertTimer(info);
+            WriteRecordingNfo(info);
 
             _logger.LogInformation("Starting Xtream recording {Name} from {Url} to {Path}", info.Name, source.Path, path);
 
@@ -364,22 +365,75 @@ public class RecordingScheduler : IDisposable
 
     private void ImportRecording(TimerInfo info)
     {
+        WriteRecordingNfo(info);
         string path = info.RecordingPath;
         string nfoPath = Path.ChangeExtension(path, ".nfo");
-        string title = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(info.Name) ? "Recording" : info.Name);
-        string plot = WebUtility.HtmlEncode(info.Overview ?? string.Empty);
-        File.WriteAllText(
-            nfoPath,
-            "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>" + Environment.NewLine
-            + "<movie>" + Environment.NewLine
-            + "  <title>" + title + "</title>" + Environment.NewLine
-            + "  <plot>" + plot + "</plot>" + Environment.NewLine
-            + "</movie>" + Environment.NewLine);
-
         _libraryMonitor.ReportFileSystemChanged(nfoPath);
         _libraryMonitor.ReportFileSystemChanged(path);
         _libraryManager.QueueLibraryScan();
         _logger.LogInformation("Queued library import for recording {Path}", path);
+    }
+
+    private static void WriteRecordingNfo(TimerInfo info)
+    {
+        string path = info.RecordingPath;
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+
+        string show = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(info.Name) ? "Recording" : info.Name);
+        string episode = WebUtility.HtmlEncode(
+            string.IsNullOrWhiteSpace(info.EpisodeTitle) ? info.Name ?? "Recording" : info.EpisodeTitle);
+        string plot = WebUtility.HtmlEncode(info.Overview ?? string.Empty);
+        string id = WebUtility.HtmlEncode(info.Id ?? string.Empty);
+        string aired = ToUtc(info.StartDate).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        string nfoPath = Path.ChangeExtension(path, ".nfo");
+
+        if (info.IsMovie)
+        {
+            File.WriteAllText(
+                nfoPath,
+                "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>" + Environment.NewLine
+                + "<movie>" + Environment.NewLine
+                + "  <title>" + show + "</title>" + Environment.NewLine
+                + "  <originaltitle>" + show + "</originaltitle>" + Environment.NewLine
+                + "  <plot>" + plot + "</plot>" + Environment.NewLine
+                + "  <uniqueid type=\"jellyfin-xtream\" default=\"true\">" + id + "</uniqueid>" + Environment.NewLine
+                + "  <lockdata>true</lockdata>" + Environment.NewLine
+                + "</movie>" + Environment.NewLine);
+            return;
+        }
+
+        string? showDir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(showDir))
+        {
+            File.WriteAllText(
+                Path.Combine(showDir, "tvshow.nfo"),
+                "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>" + Environment.NewLine
+                + "<tvshow>" + Environment.NewLine
+                + "  <title>" + show + "</title>" + Environment.NewLine
+                + "  <plot>" + plot + "</plot>" + Environment.NewLine
+                + "  <uniqueid type=\"jellyfin-xtream\" default=\"true\">" + WebUtility.HtmlEncode(info.ShowId ?? id) + "</uniqueid>" + Environment.NewLine
+                + "  <lockdata>true</lockdata>" + Environment.NewLine
+                + "</tvshow>" + Environment.NewLine);
+        }
+
+        string season = info.SeasonNumber?.ToString(CultureInfo.InvariantCulture) ?? string.Empty;
+        string episodeNo = info.EpisodeNumber?.ToString(CultureInfo.InvariantCulture) ?? string.Empty;
+        File.WriteAllText(
+            nfoPath,
+            "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>" + Environment.NewLine
+            + "<episodedetails>" + Environment.NewLine
+            + "  <title>" + episode + "</title>" + Environment.NewLine
+            + "  <showtitle>" + show + "</showtitle>" + Environment.NewLine
+            + "  <plot>" + plot + "</plot>" + Environment.NewLine
+            + "  <aired>" + aired + "</aired>" + Environment.NewLine
+            + (string.IsNullOrEmpty(season) ? string.Empty : "  <season>" + season + "</season>" + Environment.NewLine)
+            + (string.IsNullOrEmpty(episodeNo) ? string.Empty : "  <episode>" + episodeNo + "</episode>" + Environment.NewLine)
+            + "  <uniqueid type=\"jellyfin-xtream\" default=\"true\">" + id + "</uniqueid>" + Environment.NewLine
+            + "  <lockdata>true</lockdata>" + Environment.NewLine
+            + "</episodedetails>" + Environment.NewLine);
     }
 
     private string GetRecordingFilePath(TimerInfo info)
@@ -391,14 +445,25 @@ public class RecordingScheduler : IDisposable
             folder = Path.Combine(_applicationPaths.DataPath, "livetv", "recordings");
         }
 
-        string name = string.IsNullOrWhiteSpace(info.Name) ? "Recording" : info.Name;
+        string show = SanitizeFileName(string.IsNullOrWhiteSpace(info.Name) ? "Recording" : info.Name);
+        string aired = ToUtc(info.StartDate).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        string episode = SanitizeFileName(string.IsNullOrWhiteSpace(info.EpisodeTitle) ? info.Id ?? "episode" : info.EpisodeTitle);
+        if (info.IsMovie)
+        {
+            return Path.Combine(folder, "Xtream", "Movies", show, show + ".ts");
+        }
+
+        return Path.Combine(folder, "Xtream", show, show + " - " + aired + " - " + episode + ".ts");
+    }
+
+    private static string SanitizeFileName(string name)
+    {
         foreach (char c in Path.GetInvalidFileNameChars())
         {
             name = name.Replace(c, '_');
         }
 
-        string stamp = ToUtc(info.StartDate).ToString("yyyyMMddHHmm", CultureInfo.InvariantCulture);
-        return Path.Combine(folder, $"{name}_{stamp}.ts");
+        return name;
     }
 
     private static DateTime ToUtc(DateTime value)
