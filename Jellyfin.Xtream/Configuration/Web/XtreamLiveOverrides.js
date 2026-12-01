@@ -39,6 +39,16 @@ export default function (view) {
     td.appendChild(image);
     tr.appendChild(td);
 
+    td = document.createElement('td');
+    const url = document.createElement('textarea');
+    url.readOnly = true;
+    url.rows = 2;
+    url.value = channel.StreamUrl || '';
+    url.title = 'Long-press to copy. Includes Xtream credentials.';
+    url.addEventListener('focus', () => url.select());
+    td.appendChild(url);
+    tr.appendChild(td);
+
     return tr;
   };
 

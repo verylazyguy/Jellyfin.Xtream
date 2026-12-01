@@ -39,6 +39,7 @@ namespace Jellyfin.Xtream.Client;
 /// <param name="logger">Instance of the <see cref="ILogger"/> interface.</param>
 public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IDisposable, IXtreamClient
 {
+    private readonly XmltvGuide _xmltvGuide = new(logger);
     private readonly JsonSerializerSettings _serializerSettings = new()
     {
         Error = NullableEventHandler(logger),
@@ -47,17 +48,18 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IDi
     public void UpdateUserAgent()
     {
         client.DefaultRequestHeaders.UserAgent.Clear();
-        if (string.IsNullOrWhiteSpace(Plugin.Instance.Configuration.UserAgent))
+        string configured = Plugin.Instance.Configuration.UserAgent;
+        if (string.IsNullOrWhiteSpace(configured))
         {
-            ProductHeaderValue header = new ProductHeaderValue("Jellyfin.Xtream", Assembly.GetExecutingAssembly().GetName().Version?.ToString());
-            ProductInfoHeaderValue userAgent = new ProductInfoHeaderValue(header);
-            client.DefaultRequestHeaders.UserAgent.Add(userAgent);
+            ProductHeaderValue header = new("Jellyfin.Xtream", Assembly.GetExecutingAssembly().GetName().Version?.ToString());
+            client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue(header));
         }
-        else
+        else if (!client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", configured))
         {
-            // Trust the correctness of the configuration.
-            client.DefaultRequestHeaders.Add("User-Agent", Plugin.Instance.Configuration.UserAgent);
+            logger.LogError("Failed to set Xtream User-Agent to {UserAgent}", configured);
         }
+
+        logger.LogInformation("Xtream User-Agent is {UserAgent}", client.DefaultRequestHeaders.UserAgent);
     }
 
     /// <summary>
@@ -169,11 +171,50 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IDi
            $"/player_api.php?username={connectionInfo.UserName}&password={connectionInfo.Password}&action=get_live_categories",
            cancellationToken);
 
-    public Task<EpgListings> GetEpgInfoAsync(ConnectionInfo connectionInfo, int streamId, CancellationToken cancellationToken) =>
-         QueryApi<EpgListings>(
-           connectionInfo,
-           $"/player_api.php?username={connectionInfo.UserName}&password={connectionInfo.Password}&action=get_simple_data_table&stream_id={streamId}",
-           cancellationToken);
+    public async Task<EpgListings> GetEpgInfoAsync(ConnectionInfo connectionInfo, int streamId, CancellationToken cancellationToken)
+    {
+        EpgListings table = await FetchEpgAsync(connectionInfo, streamId, "get_simple_data_table", cancellationToken).ConfigureAwait(false);
+        if (table.Listings.Count > 0)
+        {
+            return table;
+        }
+
+        EpgListings shortEpg = await FetchEpgAsync(connectionInfo, streamId, "get_short_epg&limit=300", cancellationToken).ConfigureAwait(false);
+        if (shortEpg.Listings.Count > 0)
+        {
+            return shortEpg;
+        }
+
+        return await _xmltvGuide.GetAsync(
+            connectionInfo,
+            client.DefaultRequestHeaders.UserAgent.ToString(),
+            streamId,
+            token => GetLiveStreamsAsync(connectionInfo, token),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<EpgListings> FetchEpgAsync(ConnectionInfo connectionInfo, int streamId, string action, CancellationToken cancellationToken)
+    {
+        Uri uri = new(connectionInfo.BaseUrl + $"/player_api.php?username={connectionInfo.UserName}&password={connectionInfo.Password}&action={action}&stream_id={streamId}");
+        string json = (await client.GetStringAsync(uri, cancellationToken).ConfigureAwait(false)).Trim();
+        if (json.Length == 0)
+        {
+            return new EpgListings();
+        }
+
+        if (json[0] == '[')
+        {
+            List<EpgInfo>? listings = JsonConvert.DeserializeObject<List<EpgInfo>>(json, _serializerSettings);
+            return listings is null || listings.Count == 0
+                ? new EpgListings()
+                : new EpgListings { Listings = listings };
+        }
+
+        EpgListings? parsed = JsonConvert.DeserializeObject<EpgListings>(json, _serializerSettings);
+        return parsed?.Listings is null || parsed.Listings.Count == 0
+            ? parsed ?? new EpgListings()
+            : parsed;
+    }
 
     /// <summary>
     /// Dispose the HTTP client.
@@ -182,6 +223,7 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IDi
     protected virtual void Dispose(bool b)
     {
         client?.Dispose();
+        _xmltvGuide.Dispose();
     }
 
     /// <inheritdoc />

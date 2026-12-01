@@ -39,4 +39,9 @@ public class ChannelResponse
     /// Gets or sets the url of the channel logo.
     /// </summary>
     public string LogoUrl { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets the direct stream URL. Contains provider credentials.
+    /// </summary>
+    public string StreamUrl { get; set; } = string.Empty;
 }

@@ -16,11 +16,13 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Mime;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Xtream.Api.Models;
 using Jellyfin.Xtream.Client;
 using Jellyfin.Xtream.Client.Models;
+using Jellyfin.Xtream.Service;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
@@ -67,6 +69,7 @@ public class XtreamController(IXtreamClient xtreamClient) : ControllerBase
             LogoUrl = stream.StreamIcon,
             Name = stream.Name,
             Number = stream.Num,
+            StreamUrl = Plugin.Instance.StreamService.GetMediaSourceInfo(StreamType.Live, stream.StreamId).Path,
         };
 
     /// <summary>
@@ -200,5 +203,26 @@ public class XtreamController(IXtreamClient xtreamClient) : ControllerBase
         IEnumerable<StreamInfo> streams = await Plugin.Instance.StreamService.GetLiveStreams(cancellationToken).ConfigureAwait(false);
         var channels = streams.Select(CreateChannelResponse).ToList();
         return Ok(channels);
+    }
+
+    /// <summary>
+    /// Get an M3U of configured live channels. Entries are direct provider URLs and include credentials.
+    /// </summary>
+    /// <param name="cancellationToken">The cancellation token for cancelling requests.</param>
+    /// <returns>An M3U playlist.</returns>
+    [Authorize(Policy = "RequiresElevation")]
+    [HttpGet("LiveTv.m3u")]
+    [Produces("audio/x-mpegurl")]
+    public async Task<ContentResult> GetLiveTvPlaylist(CancellationToken cancellationToken)
+    {
+        IEnumerable<StreamInfo> streams = await Plugin.Instance.StreamService.GetLiveStreams(cancellationToken).ConfigureAwait(false);
+        StringBuilder playlist = new("#EXTM3U\n");
+        foreach (StreamInfo stream in streams)
+        {
+            playlist.Append("#EXTINF:-1,").Append(stream.Name.Replace('\n', ' ')).Append('\n');
+            playlist.Append(Plugin.Instance.StreamService.GetMediaSourceInfo(StreamType.Live, stream.StreamId).Path).Append('\n');
+        }
+
+        return Content(playlist.ToString(), "audio/x-mpegurl");
     }
 }

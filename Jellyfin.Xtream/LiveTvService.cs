@@ -63,13 +63,14 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
         foreach (StreamInfo channel in await plugin.StreamService.GetLiveStreamsWithOverrides(cancellationToken).ConfigureAwait(false))
         {
             ParsedName parsed = StreamService.ParseName(channel.Name);
+            string streamUrl = plugin.StreamService.GetMediaSourceInfo(StreamType.Live, channel.StreamId).Path;
             items.Add(new ChannelInfo()
             {
                 Id = StreamService.ToGuid(StreamService.LiveTvPrefix, channel.StreamId, 0, 0).ToString(),
                 Number = channel.Num.ToString(CultureInfo.InvariantCulture),
                 ImageUrl = channel.StreamIcon,
                 Name = parsed.Title,
-                Tags = parsed.Tags,
+                Tags = [.. parsed.Tags, streamUrl],
             });
         }
 
@@ -329,7 +330,10 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
             Plugin plugin = Plugin.Instance;
             {
                 EpgListings epgs = await xtreamClient.GetEpgInfoAsync(plugin.Creds, streamId, cancellationToken).ConfigureAwait(false);
-                foreach (EpgInfo epg in epgs.Listings)
+                string streamUrl = plugin.StreamService.GetMediaSourceInfo(StreamType.Live, streamId).Path;
+                int listingCount = epgs.Listings?.Count ?? 0;
+
+                foreach (EpgInfo epg in epgs.Listings ?? [])
                 {
                     items.Add(new()
                     {
@@ -338,20 +342,42 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
                         StartDate = epg.Start,
                         EndDate = epg.End,
                         Name = epg.Title,
-                        Overview = epg.Description,
+                        Overview = string.IsNullOrEmpty(epg.Description) ? streamUrl : epg.Description + "\n\n" + streamUrl,
                         IsMovie = false,
                         IsSeries = true,
                         ShowId = StreamService.GetShowId(epg.Title),
                     });
                 }
-            }
 
-            memoryCache.Set(key, items, DateTimeOffset.Now.AddMinutes(10));
+                if (listingCount > 0)
+                {
+                    memoryCache.Set(key, items, DateTimeOffset.Now.AddMinutes(10));
+                }
+            }
         }
 
-        return from epg in items
-               where epg.EndDate >= startDateUtc && epg.StartDate < endDateUtc
-               select epg;
+        ICollection<ProgramInfo> programs = items ?? [];
+        List<ProgramInfo> inWindow = programs.Where(epg => epg.EndDate >= startDateUtc && epg.StartDate < endDateUtc).ToList();
+        if (inWindow.Count == 0)
+        {
+            string reason = programs.Count == 0
+                ? $"Xtream returned no EPG listings for stream {streamId}."
+                : $"Xtream returned {programs.Count} listings ({programs.Min(epg => epg.StartDate):u}–{programs.Max(epg => epg.EndDate):u}) but none overlap {startDateUtc:u}–{endDateUtc:u}.";
+
+            inWindow.Add(new ProgramInfo
+            {
+                ChannelId = channelId,
+                EndDate = startDateUtc.AddHours(1) < endDateUtc ? startDateUtc.AddHours(1) : endDateUtc,
+                Id = StreamService.ToGuid(StreamService.EpgPrefix, streamId, -1, 0).ToString(),
+                IsMovie = false,
+                IsSeries = false,
+                Name = "No EPG",
+                Overview = reason,
+                StartDate = startDateUtc,
+            });
+        }
+
+        return inWindow;
     }
 
     /// <inheritdoc />
