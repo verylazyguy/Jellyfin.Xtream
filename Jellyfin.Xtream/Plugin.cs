@@ -103,9 +103,13 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// <inheritdoc />
     public IEnumerable<PluginPageInfo> GetPages()
     {
-        return new[]
-        {
-            CreateStatic("XtreamCredentials.html"),
+        PluginPageInfo credentials = CreateStatic("XtreamCredentials.html");
+        credentials.DisplayName = "Jellyfin Xtream";
+        credentials.EnableInMainMenu = true;
+        credentials.MenuIcon = "live_tv";
+        return
+        [
+            credentials,
             CreateStatic("XtreamCredentials.js"),
             CreateStatic("Xtream.css"),
             CreateStatic("Xtream.js"),
@@ -117,7 +121,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
             CreateStatic("XtreamSeries.js"),
             CreateStatic("XtreamVod.html"),
             CreateStatic("XtreamVod.js"),
-        };
+        ];
     }
 
     /// <inheritdoc />
