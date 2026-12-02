@@ -79,6 +79,21 @@ public partial class StreamService(IXtreamClient xtreamClient)
     public const int CatchupStreamPrefix = 0x5d774c3c;
 
     /// <summary>
+    /// The id prefix for catch-up items after the playback URL change.
+    /// </summary>
+    public const int CatchupPlayPrefix = 0x5d774c3f;
+
+    /// <summary>
+    /// The id prefix for catch-up items saved with a media source file.
+    /// </summary>
+    public const int CatchupSavedPrefix = 0x5d774c40;
+
+    /// <summary>
+    /// The id prefix for catch-up items whose start time is stored in the id.
+    /// </summary>
+    public const int CatchupSlotPrefix = 0x5d774c41;
+
+    /// <summary>
     /// The id prefix for media source items.
     /// </summary>
     public const int MediaSourcePrefix = 0x5d774c3d;
@@ -403,14 +418,17 @@ public partial class StreamService(IXtreamClient xtreamClient)
 
         if (type == StreamType.CatchUp)
         {
-            string? startString = start?.ToString("yyyy'-'MM'-'dd':'HH'-'mm", CultureInfo.InvariantCulture);
-            uri = $"{config.BaseUrl}/streaming/timeshift.php?username={config.Username}&password={config.Password}&stream={id}&start={startString}&duration={durationMinutes}";
+            DateTime when = DateTime.SpecifyKind(start ?? DateTime.UtcNow, DateTimeKind.Utc);
+            string startString = when.ToString("yyyy-MM-dd:HH-mm", CultureInfo.InvariantCulture);
+            int minutes = Math.Max(1, durationMinutes);
+            uri = $"{config.BaseUrl}/timeshift/{config.Username}/{config.Password}/{minutes}/{startString}/{id}.ts";
         }
 
         bool isLive = type == StreamType.Live;
+        bool knownVideo = videoInfo?.Index is >= 0;
         return new MediaSourceInfo()
         {
-            Container = extension,
+            Container = type == StreamType.CatchUp ? "ts" : string.IsNullOrEmpty(extension) ? "mp4" : extension,
             EncoderProtocol = MediaProtocol.Http,
             Id = ToGuid(MediaSourcePrefix, (int)type, id, 0).ToString(),
             IsInfiniteStream = isLive,
@@ -421,15 +439,15 @@ public partial class StreamService(IXtreamClient xtreamClient)
                 {
                     AspectRatio = videoInfo?.AspectRatio,
                     BitDepth = videoInfo?.BitsPerRawSample,
-                    Codec = videoInfo?.CodecName,
+                    Codec = videoInfo?.CodecName ?? "h264",
                     ColorPrimaries = videoInfo?.ColorPrimaries,
                     ColorRange = videoInfo?.ColorRange,
                     ColorSpace = videoInfo?.ColorSpace,
                     ColorTransfer = videoInfo?.ColorTransfer,
                     Height = videoInfo?.Height,
-                    Index = videoInfo?.Index ?? -1,
+                    Index = knownVideo ? videoInfo!.Index : 0,
                     IsAVC = videoInfo?.IsAVC,
-                    IsInterlaced = true,
+                    IsInterlaced = false,
                     Level = videoInfo?.Level,
                     PixelFormat = videoInfo?.PixelFormat,
                     Profile = videoInfo?.Profile,
@@ -441,8 +459,8 @@ public partial class StreamService(IXtreamClient xtreamClient)
                     BitRate = audioInfo?.Bitrate,
                     ChannelLayout = audioInfo?.ChannelLayout,
                     Channels = audioInfo?.Channels,
-                    Codec = audioInfo?.CodecName,
-                    Index = audioInfo?.Index ?? -1,
+                    Codec = audioInfo?.CodecName ?? "aac",
+                    Index = audioInfo?.Index is >= 0 ? audioInfo.Index : 1,
                     Profile = audioInfo?.Profile,
                     SampleRate = audioInfo?.SampleRate,
                     Type = MediaStreamType.Audio,
@@ -455,8 +473,38 @@ public partial class StreamService(IXtreamClient xtreamClient)
             RequiresOpening = restream,
             SupportsDirectPlay = true,
             SupportsDirectStream = true,
-            SupportsProbing = true,
+            SupportsProbing = false,
         };
+    }
+
+    /// <summary>
+    /// Gets the catch-up URL shapes panels commonly accept.
+    /// </summary>
+    /// <param name="streamId">The live stream id.</param>
+    /// <param name="startUtc">The programme start.</param>
+    /// <param name="durationMinutes">The programme length in minutes.</param>
+    /// <returns>The candidate URLs.</returns>
+    public static string[] CatchupCandidates(int streamId, DateTime startUtc, int durationMinutes)
+    {
+        PluginConfiguration config = Plugin.Instance.Configuration;
+        DateTime utc = DateTime.SpecifyKind(startUtc, DateTimeKind.Utc);
+        string utcClock = utc.ToString("yyyy-MM-dd:HH-mm", CultureInfo.InvariantCulture);
+        string localClock = utc.ToLocalTime().ToString("yyyy-MM-dd:HH-mm", CultureInfo.InvariantCulture);
+        long unix = new DateTimeOffset(utc).ToUnixTimeSeconds();
+        int minutes = Math.Max(1, durationMinutes);
+        int seconds = minutes * 60;
+        string user = config.Username;
+        string pass = config.Password;
+        string root = config.BaseUrl.TrimEnd('/');
+        return
+        [
+            $"{root}/timeshift/{user}/{pass}/{minutes}/{utcClock}/{streamId}.ts",
+            $"{root}/timeshift/{user}/{pass}/{minutes}/{localClock}/{streamId}.ts",
+            $"{root}/timeshift/{user}/{pass}/{minutes}/{utcClock}/{streamId}.m3u8",
+            $"{root}/streaming/timeshift.php?username={user}&password={pass}&stream={streamId}&start={utcClock}&duration={minutes}",
+            $"{root}/streaming/timeshift.php?username={user}&password={pass}&stream={streamId}&start={unix}&duration={seconds}",
+            $"{root}/live/{user}/{pass}/{streamId}.ts?utc={unix}&lutc={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}",
+        ];
     }
 
     // Matches tags in brackets [TAG] or pipe-delimited |TAG| (with optional spaces and Unicode pipe variants)

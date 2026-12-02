@@ -22,6 +22,7 @@ using System.Threading.Tasks;
 using Jellyfin.Xtream.Client.Models;
 using Jellyfin.Xtream.Providers;
 using Jellyfin.Xtream.Service;
+using MediaBrowser.Controller;
 using MediaBrowser.Controller.Channels;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Channels;
@@ -35,7 +36,8 @@ namespace Jellyfin.Xtream;
 /// The Xtream Codes API channel.
 /// </summary>
 /// <param name="logger">Instance of the <see cref="ILogger"/> interface.</param>
-public class VodChannel(ILogger<VodChannel> logger) : IChannel, IDisableMediaSourceDisplay
+/// <param name="appHost">Instance of the <see cref="IServerApplicationHost"/> interface.</param>
+public class VodChannel(ILogger<VodChannel> logger, IServerApplicationHost appHost) : IChannel, IDisableMediaSourceDisplay, IRequiresMediaInfoCallback
 {
     /// <inheritdoc />
     public string? Name => "Xtream Video On-Demand";
@@ -118,25 +120,21 @@ public class VodChannel(ILogger<VodChannel> logger) : IChannel, IDisableMediaSou
     {
         long added = long.Parse(stream.Added, CultureInfo.InvariantCulture);
         ParsedName parsedName = StreamService.ParseName(stream.Name);
-
-        List<MediaSourceInfo> sources =
-        [
-            Plugin.Instance.StreamService.GetMediaSourceInfo(
-                StreamType.Vod,
-                stream.StreamId,
-                stream.ContainerExtension)
-        ];
-
-        ChannelItemInfo result = new ChannelItemInfo()
+        string itemId = StreamService.ToGuid(StreamService.StreamPrefix, ChannelPlayback.ExtensionCode(stream.ContainerExtension), 3, stream.StreamId).ToString();
+        MediaSourceInfo source = Plugin.Instance.StreamService.GetMediaSourceInfo(StreamType.Vod, stream.StreamId, stream.ContainerExtension);
+        ChannelPlayback.UseLocalProxy(source, appHost, itemId);
+        ChannelPlayback.Persist(appHost, itemId, "Xtream Video On-Demand", typeof(MediaBrowser.Controller.Entities.Movies.Movie), source);
+        ChannelItemInfo result = new()
         {
             ContentType = ChannelMediaContentType.Movie,
             DateCreated = DateTimeOffset.FromUnixTimeSeconds(added).DateTime,
-            Id = $"{StreamService.StreamPrefix}{stream.StreamId}",
+            Id = itemId,
             ImageUrl = stream.StreamIcon,
-            IsLiveStream = false,
-            MediaSources = sources,
+            IsLiveStream = true,
+            MediaSources = [source],
             MediaType = ChannelMediaType.Video,
             Name = parsedName.Title,
+            RunTimeTicks = TimeSpan.TicksPerHour,
             Tags = new List<string>(parsedName.Tags),
             Type = ChannelItemType.Media,
             ProviderIds = { { XtreamVodProvider.ProviderName, stream.StreamId.ToString(CultureInfo.InvariantCulture) } },
@@ -167,6 +165,25 @@ public class VodChannel(ILogger<VodChannel> logger) : IChannel, IDisableMediaSou
             TotalRecordCount = items.Count
         };
         return result;
+    }
+
+    /// <inheritdoc />
+    public Task<IEnumerable<MediaSourceInfo>> GetChannelItemMediaInfo(string id, CancellationToken cancellationToken)
+    {
+        if (!Guid.TryParse(id, out Guid guid))
+        {
+            return Task.FromResult<IEnumerable<MediaSourceInfo>>([]);
+        }
+
+        StreamService.FromGuid(guid, out int prefix, out int extensionCode, out int _, out int streamId);
+        if (prefix != StreamService.StreamPrefix)
+        {
+            return Task.FromResult<IEnumerable<MediaSourceInfo>>([]);
+        }
+
+        MediaSourceInfo source = Plugin.Instance.StreamService.GetMediaSourceInfo(StreamType.Vod, streamId, ChannelPlayback.ExtensionFromCode(extensionCode));
+        ChannelPlayback.UseLocalProxy(source, appHost, id);
+        return Task.FromResult<IEnumerable<MediaSourceInfo>>([source]);
     }
 
     /// <inheritdoc />

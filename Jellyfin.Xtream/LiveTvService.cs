@@ -106,6 +106,15 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
             return Task.CompletedTask;
         }
 
+        if (timerStore.GetTimers().Any(timer =>
+            string.Equals(timer.ChannelId, info.ChannelId, StringComparison.OrdinalIgnoreCase)
+            && Math.Abs((timer.StartDate - info.StartDate).TotalMinutes) < 2
+            && timer.Status is not MediaBrowser.Model.LiveTv.RecordingStatus.Cancelled))
+        {
+            recordingScheduler.NotifyTimersChanged();
+            return Task.CompletedTask;
+        }
+
         if (string.IsNullOrEmpty(info.Id))
         {
             info.Id = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);

@@ -172,19 +172,6 @@ public class RecordingScheduler : IDisposable
             DateTime start = ToUtc(info.StartDate).AddSeconds(-Math.Max(info.PrePaddingSeconds, 0));
             DateTime end = ComputeStopUtc(info, now, start);
 
-            _logger.LogInformation(
-                "Timer {TimerId} {Name} status {Status} start {Start} ({StartKind}) end {End} ({EndKind}) stop {Stop} now {Now} channel {ChannelId}",
-                info.Id,
-                info.Name,
-                info.Status,
-                info.StartDate,
-                info.StartDate.Kind,
-                info.EndDate,
-                info.EndDate.Kind,
-                end,
-                now,
-                info.ChannelId);
-
             if (now < start)
             {
                 continue;
@@ -259,10 +246,10 @@ public class RecordingScheduler : IDisposable
             info.Id,
             endUtc,
             info.ChannelId);
-        _ = RecordAsync(info, cts);
+        _ = RecordAsync(info, cts, endUtc);
     }
 
-    private async Task RecordAsync(TimerInfo info, CancellationTokenSource cts)
+    private async Task RecordAsync(TimerInfo info, CancellationTokenSource cts, DateTime endUtc)
     {
         try
         {
@@ -287,38 +274,62 @@ public class RecordingScheduler : IDisposable
             _logger.LogInformation("Starting Xtream recording {Name} from {Url} to {Path}", info.Name, source.Path, path);
 
             _libraryMonitor.ReportFileSystemChangeBeginning(path);
+            FileMode mode = FileMode.Create;
             try
             {
-                HttpResponseMessage response = await _httpClient
-                    .GetAsync(source.Path, HttpCompletionOption.ResponseHeadersRead, cts.Token)
-                    .ConfigureAwait(false);
-                try
+                while (DateTime.UtcNow < endUtc && !cts.IsCancellationRequested)
                 {
-                    if (Redirects.Contains(response.StatusCode) && response.Headers.Location is not null)
+                    try
                     {
-                        Uri location = response.Headers.Location;
-                        _logger.LogDebug("Recording {Name} redirected to {Url}", info.Name, location);
-                        response.Dispose();
-                        response = await _httpClient
-                            .GetAsync(location, HttpCompletionOption.ResponseHeadersRead, cts.Token)
+                        HttpResponseMessage response = await _httpClient
+                            .GetAsync(source.Path, HttpCompletionOption.ResponseHeadersRead, cts.Token)
                             .ConfigureAwait(false);
-                    }
-
-                    response.EnsureSuccessStatusCode();
-
-                    Stream input = await response.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
-                    await using (input.ConfigureAwait(false))
-                    {
-                        FileStream output = new(path, FileMode.Create, FileAccess.Write, FileShare.Read);
-                        await using (output.ConfigureAwait(false))
+                        try
                         {
-                            await input.CopyToAsync(output, cts.Token).ConfigureAwait(false);
+                            if (Redirects.Contains(response.StatusCode) && response.Headers.Location is not null)
+                            {
+                                Uri location = response.Headers.Location;
+                                response.Dispose();
+                                response = await _httpClient
+                                    .GetAsync(location, HttpCompletionOption.ResponseHeadersRead, cts.Token)
+                                    .ConfigureAwait(false);
+                            }
+
+                            response.EnsureSuccessStatusCode();
+                            Stream input = await response.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
+                            await using (input.ConfigureAwait(false))
+                            {
+                                FileStream output = new(path, mode, FileAccess.Write, FileShare.Read);
+                                await using (output.ConfigureAwait(false))
+                                {
+                                    await input.CopyToAsync(output, cts.Token).ConfigureAwait(false);
+                                }
+                            }
                         }
+                        finally
+                        {
+                            response.Dispose();
+                        }
+
+                        mode = FileMode.Append;
+                        if (DateTime.UtcNow >= endUtc)
+                        {
+                            break;
+                        }
+
+                        _logger.LogWarning("Xtream recording {Name} disconnected; appending to {Path}", info.Name, path);
+                        await Task.Delay(TimeSpan.FromSeconds(5), cts.Token).ConfigureAwait(false);
                     }
-                }
-                finally
-                {
-                    response.Dispose();
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Xtream recording {Name} interrupted; retrying the same file", info.Name);
+                        mode = File.Exists(path) ? FileMode.Append : FileMode.Create;
+                        await Task.Delay(TimeSpan.FromSeconds(5), cts.Token).ConfigureAwait(false);
+                    }
                 }
             }
             finally
@@ -387,7 +398,7 @@ public class RecordingScheduler : IDisposable
             string.IsNullOrWhiteSpace(info.EpisodeTitle) ? info.Name ?? "Recording" : info.EpisodeTitle);
         string plot = WebUtility.HtmlEncode(info.Overview ?? string.Empty);
         string id = WebUtility.HtmlEncode(info.Id ?? string.Empty);
-        string aired = ToUtc(info.StartDate).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        string aired = ToLocal(info.StartDate).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         string nfoPath = Path.ChangeExtension(path, ".nfo");
 
         if (info.IsMovie)
@@ -446,7 +457,7 @@ public class RecordingScheduler : IDisposable
         }
 
         string show = SanitizeFileName(string.IsNullOrWhiteSpace(info.Name) ? "Recording" : info.Name);
-        string aired = ToUtc(info.StartDate).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        string aired = ToLocal(info.StartDate).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         string episode = SanitizeFileName(string.IsNullOrWhiteSpace(info.EpisodeTitle) ? info.Id ?? "episode" : info.EpisodeTitle);
         if (info.IsMovie)
         {
@@ -464,6 +475,16 @@ public class RecordingScheduler : IDisposable
         }
 
         return name;
+    }
+
+    private static DateTime ToLocal(DateTime value)
+    {
+        return value.Kind switch
+        {
+            DateTimeKind.Local => value,
+            DateTimeKind.Utc => value.ToLocalTime(),
+            _ => DateTime.SpecifyKind(value, DateTimeKind.Utc).ToLocalTime(),
+        };
     }
 
     private static DateTime ToUtc(DateTime value)

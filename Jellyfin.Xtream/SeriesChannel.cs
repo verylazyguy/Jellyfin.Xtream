@@ -21,6 +21,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Xtream.Client.Models;
 using Jellyfin.Xtream.Service;
+using MediaBrowser.Controller;
 using MediaBrowser.Controller.Channels;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Providers;
@@ -35,7 +36,8 @@ namespace Jellyfin.Xtream;
 /// The Xtream Codes API channel.
 /// </summary>
 /// <param name="logger">Instance of the <see cref="ILogger"/> interface.</param>
-public class SeriesChannel(ILogger<SeriesChannel> logger) : IChannel, IDisableMediaSourceDisplay
+/// <param name="appHost">Instance of the <see cref="IServerApplicationHost"/> interface.</param>
+public class SeriesChannel(ILogger<SeriesChannel> logger, IServerApplicationHost appHost) : IChannel, IDisableMediaSourceDisplay, IRequiresMediaInfoCallback
 {
     /// <inheritdoc />
     public string? Name => "Xtream Series";
@@ -199,29 +201,27 @@ public class SeriesChannel(ILogger<SeriesChannel> logger) : IChannel, IDisableMe
     {
         Client.Models.SeriesInfo serie = series.Info;
         ParsedName parsedName = StreamService.ParseName(episode.Title);
-        List<MediaSourceInfo> sources =
-        [
-            Plugin.Instance.StreamService.GetMediaSourceInfo(
-                StreamType.Series,
-                episode.EpisodeId,
-                episode.ContainerExtension,
-                videoInfo: episode.Info?.Video,
-                audioInfo: episode.Info?.Audio)
-        ];
-
+        string itemId = StreamService.ToGuid(StreamService.EpisodePrefix, ChannelPlayback.ExtensionCode(episode.ContainerExtension), 3, episode.EpisodeId).ToString();
+        MediaSourceInfo source = Plugin.Instance.StreamService.GetMediaSourceInfo(
+            StreamType.Series,
+            episode.EpisodeId,
+            episode.ContainerExtension,
+            videoInfo: episode.Info?.Video,
+            audioInfo: episode.Info?.Audio);
+        ChannelPlayback.UseLocalProxy(source, appHost, itemId);
+        ChannelPlayback.Persist(appHost, itemId, "Xtream Series", typeof(MediaBrowser.Controller.Entities.TV.Episode), source);
         string? cover = episode.Info?.MovieImage;
         cover ??= season?.Cover;
         cover ??= serie.Cover;
-
         return new()
         {
             ContentType = ChannelMediaContentType.Episode,
             DateCreated = episode.Added,
             Genres = GetGenres(serie.Genre),
-            Id = StreamService.ToGuid(StreamService.EpisodePrefix, 0, 0, episode.EpisodeId).ToString(),
+            Id = itemId,
             IndexNumber = episode.EpisodeNum,
-            IsLiveStream = false,
-            MediaSources = sources,
+            IsLiveStream = true,
+            MediaSources = [source],
             MediaType = ChannelMediaType.Video,
             Name = $"Episode {episode.EpisodeNum}",
             Overview = episode.Info?.Plot,
@@ -278,6 +278,25 @@ public class SeriesChannel(ILogger<SeriesChannel> logger) : IChannel, IDisableMe
             Items = items,
             TotalRecordCount = items.Count
         };
+    }
+
+    /// <inheritdoc />
+    public Task<IEnumerable<MediaSourceInfo>> GetChannelItemMediaInfo(string id, CancellationToken cancellationToken)
+    {
+        if (!Guid.TryParse(id, out Guid guid))
+        {
+            return Task.FromResult<IEnumerable<MediaSourceInfo>>([]);
+        }
+
+        StreamService.FromGuid(guid, out int prefix, out int extensionCode, out int _, out int episodeId);
+        if (prefix != StreamService.EpisodePrefix)
+        {
+            return Task.FromResult<IEnumerable<MediaSourceInfo>>([]);
+        }
+
+        MediaSourceInfo source = Plugin.Instance.StreamService.GetMediaSourceInfo(StreamType.Series, episodeId, ChannelPlayback.ExtensionFromCode(extensionCode));
+        ChannelPlayback.UseLocalProxy(source, appHost, id);
+        return Task.FromResult<IEnumerable<MediaSourceInfo>>([source]);
     }
 
     /// <inheritdoc />

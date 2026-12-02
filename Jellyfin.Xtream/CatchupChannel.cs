@@ -22,6 +22,7 @@ using System.Threading.Tasks;
 using Jellyfin.Xtream.Client;
 using Jellyfin.Xtream.Client.Models;
 using Jellyfin.Xtream.Service;
+using MediaBrowser.Controller;
 using MediaBrowser.Controller.Channels;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Channels;
@@ -36,7 +37,8 @@ namespace Jellyfin.Xtream;
 /// </summary>
 /// <param name="logger">Instance of the <see cref="ILogger"/> interface.</param>
 /// <param name="xtreamClient">Instance of the <see cref="IXtreamClient"/> interface.</param>
-public class CatchupChannel(ILogger<CatchupChannel> logger, IXtreamClient xtreamClient) : IChannel, IDisableMediaSourceDisplay
+/// <param name="appHost">Instance of the <see cref="IServerApplicationHost"/> interface.</param>
+public class CatchupChannel(ILogger<CatchupChannel> logger, IXtreamClient xtreamClient, IServerApplicationHost appHost) : IChannel, IDisableMediaSourceDisplay, IRequiresMediaInfoCallback
 {
     private readonly ILogger<CatchupChannel> _logger = logger;
 
@@ -191,6 +193,7 @@ public class CatchupChannel(ILogger<CatchupChannel> logger, IXtreamClient xtream
         if (epgs.Listings.Count == 0)
         {
             int durationMinutes = 24 * 60;
+            string fallbackId = StreamService.ToGuid(StreamService.CatchupSavedPrefix, channelId, 0, day).ToString();
             return new()
             {
                 Items = new List<ChannelItemInfo>()
@@ -198,11 +201,9 @@ public class CatchupChannel(ILogger<CatchupChannel> logger, IXtreamClient xtream
                         new()
                         {
                             ContentType = ChannelMediaContentType.TvExtra,
-                            Id = StreamService.ToGuid(StreamService.CatchupStreamPrefix, channelId, 0, day).ToString(),
-                            IsLiveStream = false,
-                            MediaSources = [
-                                plugin.StreamService.GetMediaSourceInfo(StreamType.CatchUp, channelId, start: start, durationMinutes: durationMinutes)
-                            ],
+                            Id = fallbackId,
+                            IsLiveStream = true,
+                            MediaSources = [ProxyCatchup(channelId, start, durationMinutes, fallbackId)],
                             MediaType = ChannelMediaType.Video,
                             Name = $"No EPG available",
                             RunTimeTicks = durationMinutes * TimeSpan.TicksPerMinute,
@@ -216,18 +217,17 @@ public class CatchupChannel(ILogger<CatchupChannel> logger, IXtreamClient xtream
         foreach (EpgInfo epg in epgs.Listings.Where(epg => epg.Start <= end && epg.End >= start))
         {
             ParsedName parsedName = StreamService.ParseName(epg.Title);
-            int durationMinutes = (int)Math.Ceiling((epg.End - epg.Start).TotalMinutes);
+            int durationMinutes = Math.Max(1, (int)Math.Ceiling((epg.End - epg.Start).TotalMinutes));
             string dateTitle = epg.Start.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture);
-            List<MediaSourceInfo> sources = [
-                plugin.StreamService.GetMediaSourceInfo(StreamType.CatchUp, channelId, start: epg.StartLocalTime, durationMinutes: durationMinutes)
-            ];
-
+            int unix = (int)new DateTimeOffset(DateTime.SpecifyKind(epg.Start, DateTimeKind.Utc)).ToUnixTimeSeconds();
+            string itemId = StreamService.ToGuid(StreamService.CatchupSlotPrefix, channel.StreamId, unix, durationMinutes).ToString();
+            List<MediaSourceInfo> sources = [ProxyCatchup(channelId, DateTime.SpecifyKind(epg.Start, DateTimeKind.Utc), durationMinutes, itemId)];
             items.Add(new()
             {
                 ContentType = ChannelMediaContentType.TvExtra,
                 DateCreated = epg.Start,
-                Id = StreamService.ToGuid(StreamService.CatchupStreamPrefix, channel.StreamId, epg.Id, day).ToString(),
-                IsLiveStream = false,
+                Id = itemId,
+                IsLiveStream = true,
                 MediaSources = sources,
                 MediaType = ChannelMediaType.Video,
                 Name = $"{dateTitle} - {parsedName.Title}",
@@ -245,6 +245,31 @@ public class CatchupChannel(ILogger<CatchupChannel> logger, IXtreamClient xtream
             TotalRecordCount = items.Count
         };
         return result;
+    }
+
+    private MediaSourceInfo ProxyCatchup(int channelId, DateTime start, int durationMinutes, string itemId)
+    {
+        MediaSourceInfo source = Plugin.Instance.StreamService.GetMediaSourceInfo(StreamType.CatchUp, channelId, start: start, durationMinutes: durationMinutes);
+        ChannelPlayback.UseLocalProxy(source, appHost, itemId);
+        ChannelPlayback.Persist(appHost, itemId, "Xtream Catch-up", typeof(MediaBrowser.Controller.Entities.Video), source);
+        return source;
+    }
+
+    /// <inheritdoc />
+    public Task<IEnumerable<MediaSourceInfo>> GetChannelItemMediaInfo(string id, CancellationToken cancellationToken)
+    {
+        if (!Guid.TryParse(id, out Guid guid))
+        {
+            return Task.FromResult<IEnumerable<MediaSourceInfo>>([]);
+        }
+
+        StreamService.FromGuid(guid, out int prefix, out int channelId, out int _, out int day);
+        if (prefix != StreamService.CatchupPlayPrefix && prefix != StreamService.CatchupStreamPrefix && prefix != StreamService.CatchupSavedPrefix && prefix != StreamService.CatchupSlotPrefix)
+        {
+            return Task.FromResult<IEnumerable<MediaSourceInfo>>([]);
+        }
+
+        return Task.FromResult<IEnumerable<MediaSourceInfo>>([ProxyCatchup(channelId, DateTime.UnixEpoch.AddDays(day), 60, id)]);
     }
 
     /// <inheritdoc />

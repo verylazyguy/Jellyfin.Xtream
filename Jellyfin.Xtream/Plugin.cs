@@ -17,11 +17,15 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+using System.Threading.Tasks;
 using Jellyfin.Xtream.Client;
 using Jellyfin.Xtream.Configuration;
 using Jellyfin.Xtream.Service;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
+using MediaBrowser.Controller;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Plugins;
 using MediaBrowser.Model.Serialization;
 using MediaBrowser.Model.Tasks;
@@ -42,8 +46,11 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// <param name="applicationPaths">Instance of the <see cref="IApplicationPaths"/> interface.</param>
     /// <param name="xmlSerializer">Instance of the <see cref="IXmlSerializer"/> interface.</param>
     /// <param name="taskManager">Instance of the <see cref="ITaskManager"/> interface.</param>
+    /// <param name="libraryManager">Instance of the <see cref="ILibraryManager"/> interface.</param>
+    /// <param name="appHost">Instance of the <see cref="IServerApplicationHost"/> interface.</param>
+    /// <param name="logger">Instance of the <see cref="ILogger"/> interface.</param>
     /// <param name="xtreamClient">Instance of the <see cref="IXtreamClient"/> interface.</param>
-    public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer, ITaskManager taskManager, IXtreamClient xtreamClient)
+    public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer, ITaskManager taskManager, ILibraryManager libraryManager, IServerApplicationHost appHost, ILogger<Plugin> logger, IXtreamClient xtreamClient)
         : base(applicationPaths, xmlSerializer)
     {
         _instance = this;
@@ -55,6 +62,33 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
         StreamService = new(xtreamClient);
         TaskService = new(taskManager);
+        libraryManager.ItemAdded += (_, args) => ScheduleSave(appHost, logger, args.Item);
+        libraryManager.ItemUpdated += (_, args) => ScheduleSave(appHost, logger, args.Item);
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(5000).ConfigureAwait(false);
+            IReadOnlyList<BaseItem> items = libraryManager.GetItemList(new InternalItemsQuery
+            {
+                SourceTypes = [SourceType.Channel],
+            });
+            int written = 0;
+            foreach (BaseItem item in items)
+            {
+                try
+                {
+                    if (ChannelPlayback.Save(appHost, item))
+                    {
+                        written++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "Failed to write Xtream media source for {Name}", item.Name);
+                }
+            }
+
+            logger.LogInformation("Wrote Xtream media sources for {Count} channel items", written);
+        });
     }
 
     /// <inheritdoc />
@@ -147,5 +181,24 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         TaskService.CancelIfRunningAndQueue(
             "Jellyfin.LiveTv",
             "Jellyfin.LiveTv.Channels.RefreshChannelsScheduledTask");
+    }
+
+    private static void ScheduleSave(IServerApplicationHost appHost, ILogger logger, BaseItem item)
+    {
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(2000).ConfigureAwait(false);
+            try
+            {
+                if (ChannelPlayback.Save(appHost, item))
+                {
+                    logger.LogInformation("Wrote Xtream media source for {Name} {Id}", item.Name, item.Id);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to write Xtream media source for {Name}", item.Name);
+            }
+        });
     }
 }
