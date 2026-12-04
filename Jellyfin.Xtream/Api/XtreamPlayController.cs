@@ -45,10 +45,11 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
     /// </summary>
     /// <param name="id">The channel item id.</param>
     /// <param name="mp4">When non-zero, remux the stream to fragmented mp4.</param>
+    /// <param name="ts">When non-zero, remux the stream to MPEG-TS.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The upstream stream.</returns>
     [HttpGet("Play/{id}")]
-    public async Task<IActionResult> Play(string id, [FromQuery] int mp4, CancellationToken cancellationToken)
+    public async Task<IActionResult> Play(string id, [FromQuery] int mp4, [FromQuery] int ts, CancellationToken cancellationToken)
     {
         string? upstream = await GetUpstreamAsync(id, cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrEmpty(upstream))
@@ -58,34 +59,51 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
 
         ILogger<XtreamPlayController> logger = HttpContext.RequestServices.GetRequiredService<ILogger<XtreamPlayController>>();
         string? ffmpeg = string.IsNullOrEmpty(encoder.EncoderPath) ? "ffmpeg" : encoder.EncoderPath;
-        logger.LogInformation("Xtream play {Id} mp4 {Mp4} ffmpeg {Ffmpeg}", id, mp4, ffmpeg);
-        if (mp4 != 0)
+        logger.LogInformation("Xtream play {Id} mp4 {Mp4} ts {Ts} ffmpeg {Ffmpeg}", id, mp4, ts, ffmpeg);
+        if (mp4 != 0 || ts != 0)
         {
-            return Remux(upstream, ffmpeg, logger, cancellationToken);
+            return Remux(upstream, ffmpeg, logger, ts != 0 ? "mpegts" : "mp4", cancellationToken);
         }
 
         using HttpRequestMessage request = new(HttpMethod.Get, upstream);
-        string userAgent = Plugin.Instance.Configuration.UserAgent;
+        string userAgent = HttpContext.Items["xtream-ua"] as string ?? Plugin.Instance.Configuration.UserAgent;
         if (!string.IsNullOrWhiteSpace(userAgent))
         {
             request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
         }
 
+        if (HttpContext.Request.Headers.TryGetValue("Range", out Microsoft.Extensions.Primitives.StringValues range))
+        {
+            request.Headers.TryAddWithoutValidation("Range", range.ToString());
+        }
+
         HttpResponseMessage response = await httpClientFactory.CreateClient()
             .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             .ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
+        if (!response.IsSuccessStatusCode && response.StatusCode != System.Net.HttpStatusCode.PartialContent)
         {
             response.Dispose();
             return StatusCode((int)response.StatusCode);
         }
 
         HttpContext.Response.RegisterForDispose(response);
+        HttpContext.Response.StatusCode = (int)response.StatusCode;
+        if (response.Content.Headers.ContentLength is long length)
+        {
+            HttpContext.Response.Headers.AcceptRanges = "bytes";
+            HttpContext.Response.ContentLength = length;
+        }
+
+        if (response.Content.Headers.ContentRange is System.Net.Http.Headers.ContentRangeHeaderValue contentRange)
+        {
+            HttpContext.Response.Headers.ContentRange = contentRange.ToString();
+        }
+
         string contentType = response.Content.Headers.ContentType?.ToString() ?? "video/mp2t";
         return File(await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false), contentType);
     }
 
-    private FileStreamResult Remux(string upstream, string ffmpeg, ILogger logger, CancellationToken cancellationToken)
+    private FileStreamResult Remux(string upstream, string ffmpeg, ILogger logger, string format, CancellationToken cancellationToken)
     {
         Process process = new()
         {
@@ -126,10 +144,15 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
         process.StartInfo.ArgumentList.Add("aac");
         process.StartInfo.ArgumentList.Add("-ac");
         process.StartInfo.ArgumentList.Add("2");
+
         process.StartInfo.ArgumentList.Add("-f");
-        process.StartInfo.ArgumentList.Add("mp4");
-        process.StartInfo.ArgumentList.Add("-movflags");
-        process.StartInfo.ArgumentList.Add("frag_keyframe+empty_moov+default_base_moof");
+        process.StartInfo.ArgumentList.Add(format);
+        if (format == "mp4")
+        {
+            process.StartInfo.ArgumentList.Add("-movflags");
+            process.StartInfo.ArgumentList.Add("frag_keyframe+empty_moov+default_base_moof");
+        }
+
         process.StartInfo.ArgumentList.Add("pipe:1");
         process.Start();
         _ = Task.Run(
@@ -152,7 +175,7 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
             }
         });
         HttpContext.Response.RegisterForDispose(process);
-        return File(process.StandardOutput.BaseStream, "video/mp4");
+        return File(process.StandardOutput.BaseStream, format == "mp4" ? "video/mp4" : "video/mp2t");
     }
 
     private async Task<string?> GetUpstreamAsync(string id, CancellationToken cancellationToken)
@@ -274,5 +297,106 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
         }
 
         return url.Replace(pass, "pass", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Serves the HLS playlist and segments used by iOS.
+    /// </summary>
+    /// <param name="id">The channel item id.</param>
+    /// <param name="file">The playlist or segment name.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The HLS file.</returns>
+    [HttpGet("Hls/{id}/{file}")]
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA3003:Review code for file path injection vulnerabilities", Justification = "The id is a playback GUID and the file name is checked before use.")]
+    public async Task<IActionResult> Hls(string id, string file, CancellationToken cancellationToken)
+    {
+        if (file.Contains('/', StringComparison.Ordinal) || file.Contains('\\', StringComparison.Ordinal) || file.Contains("..", StringComparison.Ordinal))
+        {
+            return BadRequest();
+        }
+
+        string dir = Path.Combine(Path.GetTempPath(), "xtream-hls", id);
+        Directory.CreateDirectory(dir);
+        if (!System.IO.File.Exists(Path.Combine(dir, "index.m3u8")))
+        {
+            string? upstream = await GetUpstreamAsync(id, cancellationToken).ConfigureAwait(false);
+            if (upstream is null)
+            {
+                return NotFound();
+            }
+
+            StartHls(id, upstream, dir);
+        }
+
+        string path = Path.Combine(dir, file);
+        for (int i = 0; i < 50 && !System.IO.File.Exists(path); i++)
+        {
+            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (!System.IO.File.Exists(path))
+        {
+            return NotFound();
+        }
+
+        string type = file.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) ? "application/vnd.apple.mpegurl" : "video/mp2t";
+        return File(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite), type);
+    }
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA3003:Review code for file path injection vulnerabilities", Justification = "The id is a playback GUID and the directory is under the temp path.")]
+    private void StartHls(string id, string upstream, string dir)
+    {
+        string started = Path.Combine(dir, ".started");
+        if (System.IO.File.Exists(started))
+        {
+            return;
+        }
+
+        System.IO.File.WriteAllText(started, "1");
+
+        string ffmpeg = string.IsNullOrEmpty(encoder.EncoderPath) ? "ffmpeg" : encoder.EncoderPath;
+        Process process = new()
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = ffmpeg,
+                WorkingDirectory = dir,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            },
+        };
+        process.StartInfo.ArgumentList.Add("-hide_banner");
+        process.StartInfo.ArgumentList.Add("-nostdin");
+        process.StartInfo.ArgumentList.Add("-loglevel");
+        process.StartInfo.ArgumentList.Add("warning");
+        string userAgent = string.IsNullOrWhiteSpace(Plugin.Instance.Configuration.UserAgent) ? "IPTVSmartersPro" : Plugin.Instance.Configuration.UserAgent;
+        process.StartInfo.ArgumentList.Add("-user_agent");
+        process.StartInfo.ArgumentList.Add(userAgent);
+        process.StartInfo.ArgumentList.Add("-i");
+        process.StartInfo.ArgumentList.Add(upstream);
+        process.StartInfo.ArgumentList.Add("-c:v");
+        process.StartInfo.ArgumentList.Add("libx264");
+        process.StartInfo.ArgumentList.Add("-preset");
+        process.StartInfo.ArgumentList.Add("veryfast");
+        process.StartInfo.ArgumentList.Add("-pix_fmt");
+        process.StartInfo.ArgumentList.Add("yuv420p");
+        process.StartInfo.ArgumentList.Add("-c:a");
+        process.StartInfo.ArgumentList.Add("aac");
+        process.StartInfo.ArgumentList.Add("-ac");
+        process.StartInfo.ArgumentList.Add("2");
+        process.StartInfo.ArgumentList.Add("-f");
+        process.StartInfo.ArgumentList.Add("hls");
+        process.StartInfo.ArgumentList.Add("-hls_time");
+        process.StartInfo.ArgumentList.Add("4");
+        process.StartInfo.ArgumentList.Add("-hls_list_size");
+        process.StartInfo.ArgumentList.Add("0");
+        process.StartInfo.ArgumentList.Add("-hls_playlist_type");
+        process.StartInfo.ArgumentList.Add("event");
+        process.StartInfo.ArgumentList.Add("-hls_flags");
+        process.StartInfo.ArgumentList.Add("independent_segments");
+        process.StartInfo.ArgumentList.Add(Path.Combine(dir, "index.m3u8"));
+        process.Start();
+        ILogger logger = HttpContext.RequestServices.GetRequiredService<ILogger<XtreamPlayController>>();
+        logger.LogInformation("Xtream HLS started for {Id}", id);
     }
 }

@@ -202,7 +202,7 @@ public class CatchupChannel(ILogger<CatchupChannel> logger, IXtreamClient xtream
                         {
                             ContentType = ChannelMediaContentType.TvExtra,
                             Id = fallbackId,
-                            IsLiveStream = true,
+                            IsLiveStream = false,
                             MediaSources = [ProxyCatchup(channelId, start, durationMinutes, fallbackId)],
                             MediaType = ChannelMediaType.Video,
                             Name = $"No EPG available",
@@ -227,7 +227,7 @@ public class CatchupChannel(ILogger<CatchupChannel> logger, IXtreamClient xtream
                 ContentType = ChannelMediaContentType.TvExtra,
                 DateCreated = epg.Start,
                 Id = itemId,
-                IsLiveStream = true,
+                IsLiveStream = false,
                 MediaSources = sources,
                 MediaType = ChannelMediaType.Video,
                 Name = $"{dateTitle} - {parsedName.Title}",

@@ -126,6 +126,12 @@ public static class ChannelPlayback
         string path = Path.Combine(item.GetInternalMetadataPath(), "channelmediasourceinfos.json");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, JsonSerializer.Serialize(new[] { source }, Jellyfin.Extensions.Json.JsonDefaults.Options));
+        if (item is Video video && !string.Equals(video.Path, play, StringComparison.Ordinal))
+        {
+            video.Path = play;
+            video.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+        }
+
         return true;
     }
 

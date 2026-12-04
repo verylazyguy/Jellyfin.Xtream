@@ -74,7 +74,7 @@ public sealed class PlaybackSourceFilter(ILibraryManager library, ILogger<Playba
             return false;
         }
 
-        string play = $"//{context.Request.Host}/Xtream/Play/{item.ExternalId}?mp4=1";
+        string play = PlayUrl(context, item);
         context.Response.Redirect(play);
         logger.LogInformation("Xtream redirected stream for {Name} to {Url}", item.Name, play);
         return true;
@@ -94,15 +94,49 @@ public sealed class PlaybackSourceFilter(ILibraryManager library, ILogger<Playba
             return false;
         }
 
-        string play = $"//{context.Request.Host}/Xtream/Play/{item.ExternalId}?mp4=1";
+        string play = PlayUrl(context, item);
+        string runtime = item.RunTimeTicks is long ticks
+            ? "\"RunTimeTicks\":" + ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) + ","
+            : string.Empty;
+        bool ios = play.Contains("/Hls/", StringComparison.Ordinal);
+        string flags = ios
+            ? "\"SupportsDirectPlay\":true,\"SupportsDirectStream\":false,\"SupportsTranscoding\":true,\"TranscodingUrl\":\"/Xtream/Hls/" + item.ExternalId + "/index.m3u8\",\"TranscodingSubProtocol\":\"hls\",\"TranscodingContainer\":\"ts\""
+            : "\"SupportsDirectPlay\":true,\"SupportsDirectStream\":true,\"SupportsTranscoding\":false";
         string json = "{\"MediaSources\":[{\"Id\":\"" + item.ExternalId
             + "\",\"Path\":\"" + play
-            + "\",\"Protocol\":\"Http\",\"Container\":\"mp4\",\"IsRemote\":true,\"SupportsDirectPlay\":true,\"SupportsDirectStream\":false,\"SupportsTranscoding\":false,\"RequiredHttpHeaders\":[],\"MediaStreams\":[{\"Codec\":\"h264\",\"Type\":\"Video\",\"Index\":0,\"IsDefault\":true},{\"Codec\":\"aac\",\"Type\":\"Audio\",\"Index\":1,\"IsDefault\":true}]}],\"PlaySessionId\":\""
+            + "\",\"Protocol\":\"Http\",\"Container\":\"" + Container(context) + "\",\"IsRemote\":true," + flags + ",\"RequiredHttpHeaders\":[],"
+            + runtime
+            + "\"MediaStreams\":[{\"Codec\":\"h264\",\"Type\":\"Video\",\"Index\":0,\"IsDefault\":true},{\"Codec\":\"aac\",\"Type\":\"Audio\",\"Index\":1,\"IsDefault\":true}]}],\"PlaySessionId\":\""
             + Guid.NewGuid().ToString("N") + "\"}";
         context.Response.ContentType = "application/json";
         await context.Response.WriteAsync(json).ConfigureAwait(false);
         logger.LogInformation("Xtream answered PlaybackInfo for {Name} at {Url}", item.Name, play);
         return true;
+    }
+
+    private static string PlayUrl(HttpContext context, BaseItem item)
+    {
+        string agent = context.Request.Headers.UserAgent.ToString();
+        bool ios = agent.Contains("iPhone", StringComparison.OrdinalIgnoreCase)
+            || agent.Contains("iPad", StringComparison.OrdinalIgnoreCase)
+            || agent.Contains("CFNetwork", StringComparison.OrdinalIgnoreCase);
+        bool browser = agent.Contains("Mozilla", StringComparison.OrdinalIgnoreCase)
+            && !ios
+            && !agent.Contains("TV", StringComparison.OrdinalIgnoreCase)
+            && !agent.Contains("Tizen", StringComparison.OrdinalIgnoreCase)
+            && !agent.Contains("Web0S", StringComparison.OrdinalIgnoreCase);
+        string query = ios ? string.Empty : browser ? "?mp4=1" : string.Empty;
+        string path = ios ? "/Xtream/Hls/" + item.ExternalId + "/index.m3u8" : "/Xtream/Play/" + item.ExternalId + query;
+        return $"//{context.Request.Host}{path}";
+    }
+
+    private static string Container(HttpContext context)
+    {
+        string agent = context.Request.Headers.UserAgent.ToString();
+        bool ios = agent.Contains("iPhone", StringComparison.OrdinalIgnoreCase)
+            || agent.Contains("iPad", StringComparison.OrdinalIgnoreCase)
+            || agent.Contains("CFNetwork", StringComparison.OrdinalIgnoreCase);
+        return agent.Contains("Mozilla", StringComparison.OrdinalIgnoreCase) && !ios ? "mp4" : ios ? "hls" : "ts";
     }
 
     private BaseItem? XtreamItem(Guid itemId)

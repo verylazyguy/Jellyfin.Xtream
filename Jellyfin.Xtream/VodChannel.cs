@@ -130,7 +130,7 @@ public class VodChannel(ILogger<VodChannel> logger, IServerApplicationHost appHo
             DateCreated = DateTimeOffset.FromUnixTimeSeconds(added).DateTime,
             Id = itemId,
             ImageUrl = stream.StreamIcon,
-            IsLiveStream = true,
+            IsLiveStream = false,
             MediaSources = [source],
             MediaType = ChannelMediaType.Video,
             Name = parsedName.Title,

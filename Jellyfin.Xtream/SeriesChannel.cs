@@ -201,7 +201,7 @@ public class SeriesChannel(ILogger<SeriesChannel> logger, IServerApplicationHost
     {
         Client.Models.SeriesInfo serie = series.Info;
         ParsedName parsedName = StreamService.ParseName(episode.Title);
-        string itemId = StreamService.ToGuid(StreamService.EpisodePrefix, ChannelPlayback.ExtensionCode(episode.ContainerExtension), 3, episode.EpisodeId).ToString();
+        string itemId = StreamService.ToGuid(StreamService.EpisodePrefix, ChannelPlayback.ExtensionCode(episode.ContainerExtension), 4, episode.EpisodeId).ToString();
         MediaSourceInfo source = Plugin.Instance.StreamService.GetMediaSourceInfo(
             StreamType.Series,
             episode.EpisodeId,
@@ -220,7 +220,7 @@ public class SeriesChannel(ILogger<SeriesChannel> logger, IServerApplicationHost
             Genres = GetGenres(serie.Genre),
             Id = itemId,
             IndexNumber = episode.EpisodeNum,
-            IsLiveStream = true,
+            IsLiveStream = false,
             MediaSources = [source],
             MediaType = ChannelMediaType.Video,
             Name = $"Episode {episode.EpisodeNum}",
