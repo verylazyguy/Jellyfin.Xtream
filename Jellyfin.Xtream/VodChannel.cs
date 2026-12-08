@@ -133,7 +133,7 @@ public class VodChannel(ILogger<VodChannel> logger, IServerApplicationHost appHo
             IsLiveStream = false,
             MediaSources = [source],
             MediaType = ChannelMediaType.Video,
-            Name = parsedName.Title,
+            Name = StreamService.StripServicePrefix(parsedName.Title),
             RunTimeTicks = TimeSpan.TicksPerHour,
             Tags = new List<string>(parsedName.Tags),
             Type = ChannelItemType.Media,

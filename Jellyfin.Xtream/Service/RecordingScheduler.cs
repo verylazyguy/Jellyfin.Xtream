@@ -271,7 +271,14 @@ public class RecordingScheduler : IDisposable
             {
                 while (DateTime.UtcNow < endUtc && !cts.IsCancellationRequested)
                 {
-                    Stream shared = Restream.OpenFeed(source.Id, source.Path);
+                    Stream? shared = Restream.OpenFeed(source.Id, source.Path);
+                    if (shared is null)
+                    {
+                        _logger.LogWarning("Xtream recording {Name} refused: connection limit reached", info.Name);
+                        info.Status = RecordingStatus.Error;
+                        break;
+                    }
+
                     _logger.LogInformation("Xtream recording {Name} is reading the shared live stream", info.Name);
                     try
                     {

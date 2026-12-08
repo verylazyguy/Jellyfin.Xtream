@@ -13,6 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Mime;
@@ -48,7 +49,7 @@ public class XtreamController(IXtreamClient xtreamClient) : ControllerBase
         new()
         {
             Id = stream.StreamId,
-            Name = stream.Name,
+            Name = StreamService.StripUsaPrefix(stream.Name),
             HasCatchup = stream.TvArchive,
             CatchupDuration = stream.TvArchiveDuration,
         };
@@ -67,7 +68,7 @@ public class XtreamController(IXtreamClient xtreamClient) : ControllerBase
         {
             Id = stream.StreamId,
             LogoUrl = stream.StreamIcon,
-            Name = stream.Name,
+            Name = StreamService.StripUsaPrefix(stream.Name),
             Number = stream.Num,
             StreamUrl = Plugin.Instance.StreamService.GetMediaSourceInfo(StreamType.Live, stream.StreamId).Path,
         };
@@ -85,7 +86,7 @@ public class XtreamController(IXtreamClient xtreamClient) : ControllerBase
         PlayerApi info = await xtreamClient.GetUserAndServerInfoAsync(plugin.Creds, cancellationToken).ConfigureAwait(false);
         return Ok(new ProviderTestResponse()
         {
-            ActiveConnections = info.UserInfo.ActiveCons,
+            ActiveConnections = Math.Max(info.UserInfo.ActiveCons, Service.ConnectionLimit.HeldCount),
             ExpiryDate = info.UserInfo.ExpDate,
             MaxConnections = info.UserInfo.MaxConnections,
             ServerTime = info.ServerInfo.TimeNow,

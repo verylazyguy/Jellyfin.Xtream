@@ -127,11 +127,12 @@ public class CatchupChannel(ILogger<CatchupChannel> logger, IXtreamClient xtream
             }
 
             ParsedName parsedName = StreamService.ParseName(channel.Name);
+            bool renamed = plugin.Configuration.LiveTvOverrides.TryGetValue(channel.StreamId, out Configuration.ChannelOverrides? overrides) && !string.IsNullOrEmpty(overrides?.Name);
             items.Add(new ChannelItemInfo()
             {
                 Id = StreamService.ToGuid(StreamService.CatchupPrefix, channel.CategoryId ?? 0, channel.StreamId, 0).ToString(),
                 ImageUrl = channel.StreamIcon,
-                Name = parsedName.Title,
+                Name = renamed ? parsedName.Title : StreamService.StripUsaPrefix(parsedName.Title),
                 Tags = new List<string>(parsedName.Tags),
                 Type = ChannelItemType.Folder,
             });

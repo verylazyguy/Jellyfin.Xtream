@@ -17,8 +17,10 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Xtream.Client;
+using Jellyfin.Xtream.Client.Models;
 using Jellyfin.Xtream.Configuration;
 using Jellyfin.Xtream.Service;
 using MediaBrowser.Common.Configuration;
@@ -123,6 +125,16 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// Gets the task service instance.
     /// </summary>
     public TaskService TaskService { get; init; }
+
+    /// <summary>
+    /// Reads the panel account, including the connection limit.
+    /// </summary>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The account info.</returns>
+    public Task<PlayerApi> GetAccountAsync(CancellationToken cancellationToken)
+    {
+        return XtreamClient.GetUserAndServerInfoAsync(Creds, cancellationToken);
+    }
 
     private static PluginPageInfo CreateStatic(string name) => new()
     {

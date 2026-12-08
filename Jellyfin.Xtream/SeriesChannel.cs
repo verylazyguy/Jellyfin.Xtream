@@ -138,8 +138,8 @@ public class SeriesChannel(ILogger<SeriesChannel> logger, IServerApplicationHost
             Genres = GetGenres(series.Genre),
             Id = StreamService.ToGuid(StreamService.SeriesPrefix, series.CategoryId, series.SeriesId, 0).ToString(),
             ImageUrl = series.Cover,
-            Name = parsedName.Title,
-            SeriesName = parsedName.Title,
+            Name = StreamService.StripServicePrefix(parsedName.Title),
+            SeriesName = StreamService.StripServicePrefix(parsedName.Title),
             People = GetPeople(series.Cast),
             Tags = new List<string>(parsedName.Tags),
             Type = ChannelItemType.Folder,
@@ -172,7 +172,7 @@ public class SeriesChannel(ILogger<SeriesChannel> logger, IServerApplicationHost
         if (season != null)
         {
             ParsedName parsedName = StreamService.ParseName(season.Name);
-            name = parsedName.Title;
+            name = StreamService.StripServicePrefix(parsedName.Title);
             tags.AddRange(parsedName.Tags);
             created = season.AirDate;
             overview = season.Overview;

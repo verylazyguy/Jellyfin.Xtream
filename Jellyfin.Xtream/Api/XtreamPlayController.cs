@@ -23,9 +23,11 @@ using System.Threading.Tasks;
 using Jellyfin.Xtream.Client;
 using Jellyfin.Xtream.Client.Models;
 using Jellyfin.Xtream.Service;
+using MediaBrowser.Controller.LiveTv;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Model.Dto;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -38,7 +40,7 @@ namespace Jellyfin.Xtream.Api;
 [ApiController]
 [AllowAnonymous]
 [Route("Xtream")]
-public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamClient xtreamClient, IMediaEncoder encoder) : ControllerBase
+public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamClient xtreamClient, IMediaEncoder encoder, Service.TimerStore timerStore) : ControllerBase
 {
     /// <summary>
     /// Streams a channel item.
@@ -55,6 +57,18 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
         if (string.IsNullOrEmpty(upstream))
         {
             return NotFound();
+        }
+
+        bool local = upstream.Contains("/Xtream/Live/", StringComparison.Ordinal) || upstream.Contains("/Xtream/Timeshift/", StringComparison.Ordinal);
+        string slot = "play:" + id;
+        if (!local && !await Service.ConnectionLimit.TryAcquireAsync(slot, cancellationToken).ConfigureAwait(false))
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests, "Xtream connection limit reached");
+        }
+
+        if (!local)
+        {
+            HttpContext.Response.RegisterForDispose(new ReleaseSlot(slot));
         }
 
         ILogger<XtreamPlayController> logger = HttpContext.RequestServices.GetRequiredService<ILogger<XtreamPlayController>>();
@@ -304,6 +318,76 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
     }
 
     /// <summary>
+    /// Serves an in-progress recording. A seek past the live edge starts at the current end.
+    /// </summary>
+    /// <param name="id">The live channel id.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The recording, followed through to live.</returns>
+    [HttpGet("Timeshift/{id}")]
+    public async Task Timeshift(string id, CancellationToken cancellationToken)
+    {
+        TimerInfo? timer = timerStore.GetTimers().FirstOrDefault(item =>
+            item.Status == MediaBrowser.Model.LiveTv.RecordingStatus.InProgress
+            && string.Equals(item.ChannelId, id, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrEmpty(item.RecordingPath)
+            && System.IO.File.Exists(item.RecordingPath));
+        if (timer?.RecordingPath is null)
+        {
+            Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+
+        FileStream file = new(timer.RecordingPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        try
+        {
+        long length = file.Length;
+        long start = 0;
+        string range = Request.Headers.Range.ToString();
+        if (range.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
+        {
+            string startText = range["bytes=".Length..].Split('-')[0];
+            if (long.TryParse(startText, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long requested) && requested > 0)
+            {
+                start = requested;
+            }
+        }
+
+        if (start >= length)
+        {
+            start = length;
+        }
+
+        file.Seek(start, SeekOrigin.Begin);
+        Response.StatusCode = StatusCodes.Status206PartialContent;
+        Response.ContentType = "video/mp2t";
+        Response.Headers.AcceptRanges = "bytes";
+        Response.Headers.ContentRange = "bytes " + start.ToString(System.Globalization.CultureInfo.InvariantCulture) + "-*/*";
+        byte[] buffer = new byte[64 * 1024];
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            int read = await file.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                if (!timerStore.TryGetTimer(timer.Id, out TimerInfo? current) || current?.Status != MediaBrowser.Model.LiveTv.RecordingStatus.InProgress)
+                {
+                    break;
+                }
+
+                await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            await Response.Body.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+            await Response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        }
+        finally
+        {
+            await file.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
     /// Streams a live channel from the single shared panel connection.
     /// </summary>
     /// <param name="id">The live channel id.</param>
@@ -323,7 +407,13 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
         }
 
         MediaSourceInfo source = Plugin.Instance.StreamService.GetMediaSourceInfo(StreamType.Live, streamId);
-        return File(Restream.OpenFeed(source.Id, source.Path), "video/mp2t");
+        Stream? feed = Restream.OpenFeed(source.Id, source.Path);
+        if (feed is null)
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests, "Xtream connection limit reached");
+        }
+
+        return File(feed, "video/mp2t");
     }
 
     /// <summary>
@@ -356,6 +446,17 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
         }
 
         string path = Path.Combine(dir, file);
+        StreamService.FromGuid(Guid.TryParse(id, out Guid liveId) ? liveId : Guid.Empty, out int livePrefix, out int _, out int _, out int _);
+        bool live = livePrefix == StreamService.LiveTvPrefix;
+        if (live && !System.IO.File.Exists(path) && !file.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
+        {
+            string? latest = Directory.EnumerateFiles(dir, "*.ts").OrderByDescending(System.IO.File.GetLastWriteTimeUtc).FirstOrDefault();
+            if (latest is not null)
+            {
+                return Redirect(Path.GetFileName(latest));
+            }
+        }
+
         for (int i = 0; i < 150 && !System.IO.File.Exists(path); i++)
         {
             await Task.Delay(100, cancellationToken).ConfigureAwait(false);
@@ -425,5 +526,20 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
         process.Start();
         ILogger logger = HttpContext.RequestServices.GetRequiredService<ILogger<XtreamPlayController>>();
         logger.LogInformation("Xtream HLS started for {Id}", id);
+    }
+
+    private sealed class ReleaseSlot : IDisposable
+    {
+        private readonly string _slot;
+
+        public ReleaseSlot(string slot)
+        {
+            _slot = slot;
+        }
+
+        public void Dispose()
+        {
+            Service.ConnectionLimit.Release(_slot);
+        }
     }
 }

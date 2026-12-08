@@ -63,13 +63,14 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
         foreach (StreamInfo channel in await plugin.StreamService.GetLiveStreamsWithOverrides(cancellationToken).ConfigureAwait(false))
         {
             ParsedName parsed = StreamService.ParseName(channel.Name);
+            bool renamed = plugin.Configuration.LiveTvOverrides.TryGetValue(channel.StreamId, out Configuration.ChannelOverrides? overrides) && !string.IsNullOrEmpty(overrides?.Name);
             string streamUrl = plugin.StreamService.GetMediaSourceInfo(StreamType.Live, channel.StreamId).Path;
             items.Add(new ChannelInfo()
             {
                 Id = StreamService.ToGuid(StreamService.LiveTvPrefix, channel.StreamId, 0, 0).ToString(),
                 Number = channel.Num.ToString(CultureInfo.InvariantCulture),
                 ImageUrl = channel.StreamIcon,
-                Name = parsed.Title,
+                Name = renamed ? parsed.Title : StreamService.StripUsaPrefix(parsed.Title),
                 Tags = [.. parsed.Tags, streamUrl],
             });
         }
@@ -427,7 +428,13 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
 
         MediaSourceInfo source = Plugin.Instance.StreamService.GetMediaSourceInfo(StreamType.Live, streamId);
         source.SupportsTranscoding = true;
-        source.Path = appHost.GetSmartApiUrl(System.Net.IPAddress.Any).TrimEnd('/') + "/Xtream/Live/" + channelId;
+        TimerInfo? recording = timerStore.GetTimers().FirstOrDefault(timer =>
+            timer.Status == MediaBrowser.Model.LiveTv.RecordingStatus.InProgress
+            && string.Equals(timer.ChannelId, channelId, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrEmpty(timer.RecordingPath));
+        string root = appHost.GetSmartApiUrl(System.Net.IPAddress.Any).TrimEnd('/');
+        source.Path = recording is null ? root + "/Xtream/Live/" + channelId : root + "/Xtream/Timeshift/" + channelId;
+        source.IsInfiniteStream = true;
         source.Container = "ts";
         if (hls)
         {

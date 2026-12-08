@@ -162,6 +162,52 @@ public partial class StreamService(IXtreamClient xtreamClient)
         };
     }
 
+    /// <summary>
+    /// Removes a 2-3 character service prefix such as "NF - " or "D+ - ".
+    /// </summary>
+    /// <param name="title">The title.</param>
+    /// <returns>The title without that prefix.</returns>
+    public static string StripServicePrefix(string title)
+    {
+        int dash = title.IndexOf(" - ", StringComparison.Ordinal);
+        if (dash is >= 2 and <= 3 && title.Length > dash + 3)
+        {
+            return title[(dash + 3)..].Trim();
+        }
+
+        return title;
+    }
+
+    /// <summary>
+    /// Removes a leading "USA - " from a default channel name.
+    /// </summary>
+    /// <param name="title">The channel title.</param>
+    /// <returns>The title without that prefix.</returns>
+    public static string StripUsaPrefix(string title)
+    {
+        const string Prefix = "USA - ";
+        int at = title.IndexOf(Prefix, StringComparison.Ordinal);
+        if (at < 0)
+        {
+            return title;
+        }
+
+        string head = title[..at].Trim();
+        if (head.Length > 0)
+        {
+            foreach (char c in head)
+            {
+                if (!char.IsDigit(c) && c is not '.' and not '-' and not ':' and not ' ')
+                {
+                    return title;
+                }
+            }
+        }
+
+        string rest = title[(at + Prefix.Length)..].Trim();
+        return rest.Length == 0 ? title : rest;
+    }
+
     private bool IsConfigured(SerializableDictionary<int, HashSet<int>> config, int category, int id)
     {
         return config.TryGetValue(category, out var values) && (values.Count == 0 || values.Contains(id));

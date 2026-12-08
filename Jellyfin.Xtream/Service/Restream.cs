@@ -113,7 +113,14 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
 
     private async Task PumpAsync(CancellationToken cancellationToken)
     {
-        Stream feed = OpenFeed(MediaSource.Id, _url);
+        Stream? feed = OpenFeed(MediaSource.Id, _url);
+        if (feed is null)
+        {
+            Active.TryRemove(MediaSource.Id, out _);
+            _copyTask = null;
+            return;
+        }
+
         try
         {
             await feed.CopyToAsync(_buffer, cancellationToken).ConfigureAwait(false);
@@ -201,12 +208,30 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
     /// </summary>
     /// <param name="key">The media source id.</param>
     /// <param name="panelUrl">The panel stream URL.</param>
-    /// <returns>A reader. Disposing it releases the connection when nobody else is using it.</returns>
-    public static Stream OpenFeed(string key, string panelUrl)
+    /// <returns>A reader, or null when the account is at its connection limit.</returns>
+    public static Stream? OpenFeed(string key, string panelUrl)
     {
-        Feed feed = Feeds.GetOrAdd(key, _ => new Feed(panelUrl));
-        feed.Increment();
-        return new FeedStream(feed, key);
+        if (Feeds.TryGetValue(key, out Feed? existing))
+        {
+            existing.Increment();
+            return new FeedStream(existing, key);
+        }
+
+        if (!ConnectionLimit.TryAcquireAsync(key, CancellationToken.None).GetAwaiter().GetResult())
+        {
+            return null;
+        }
+
+        Feed created = new(panelUrl);
+        if (!Feeds.TryAdd(key, created))
+        {
+            created.Stop();
+            ConnectionLimit.Release(key);
+            return OpenFeed(key, panelUrl);
+        }
+
+        created.Increment();
+        return new FeedStream(created, key);
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "Stopped when the last reader leaves.")]
@@ -341,6 +366,7 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
                 if (Feeds.TryGetValue(_key, out Feed? feed) && feed.Decrement() <= 0 && Feeds.TryRemove(_key, out _))
                 {
                     feed.Stop();
+                    ConnectionLimit.Release(_key);
                 }
             }
 

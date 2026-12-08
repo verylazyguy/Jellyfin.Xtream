@@ -45,6 +45,11 @@ public class PluginConfiguration : BasePluginConfiguration
     public string UserAgent { get; set; } = string.Empty;
 
     /// <summary>
+    /// Gets or sets a value indicating whether new streams are refused at the panel connection limit.
+    /// </summary>
+    public bool EnforceConnectionLimit { get; set; }
+
+    /// <summary>
     /// Gets or sets a value indicating whether the Catch-up channel is visible.
     /// </summary>
     public bool IsCatchupVisible { get; set; }
