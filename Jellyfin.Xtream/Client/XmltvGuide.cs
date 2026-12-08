@@ -68,16 +68,12 @@ public sealed class XmltvGuide : IDisposable
         Dictionary<string, List<EpgInfo>> index = await EnsureAsync(connectionInfo, userAgent, loadStreams, cancellationToken).ConfigureAwait(false);
         string epgId = _epgChannelIds != null && _epgChannelIds.TryGetValue(streamId, out string? id) ? id : string.Empty;
         string streamName = _streamNames != null && _streamNames.TryGetValue(streamId, out string? name) ? name : string.Empty;
-        if (index.TryGetValue(epgId, out List<EpgInfo>? byId) && epgId.Length > 0)
+        if (epgId.Length > 0 && index.TryGetValue(epgId, out List<EpgInfo>? listings))
         {
-            return new EpgListings { Listings = byId };
+            return new EpgListings { Listings = listings };
         }
 
-        if (streamName.Length > 0 && index.TryGetValue(streamName, out List<EpgInfo>? byName))
-        {
-            return new EpgListings { Listings = byName };
-        }
-
+        _logger.LogInformation("No XMLTV row for stream {StreamId} epg_channel_id {EpgId} name {Name}", streamId, epgId, streamName);
         return new EpgListings();
     }
 
@@ -165,8 +161,7 @@ public sealed class XmltvGuide : IDisposable
 
     private static async Task<Dictionary<string, List<EpgInfo>>> ParseAsync(Stream body, CancellationToken cancellationToken)
     {
-        Dictionary<string, List<EpgInfo>> index = new(StringComparer.OrdinalIgnoreCase);
-        Dictionary<string, List<string>> namesById = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, List<EpgInfo>> index = new(StringComparer.Ordinal);
         int nextId = 1;
         using XmlReader reader = XmlReader.Create(body, new XmlReaderSettings { Async = true, DtdProcessing = DtdProcessing.Parse, XmlResolver = null });
         while (await reader.ReadAsync().ConfigureAwait(false))
@@ -177,30 +172,8 @@ public sealed class XmltvGuide : IDisposable
                 continue;
             }
 
-            if (reader.Name == "channel" && !reader.IsEmptyElement)
+            if (reader.Name == "channel")
             {
-                string channelId = reader.GetAttribute("id") ?? string.Empty;
-                int channelDepth = reader.Depth;
-                while (await reader.ReadAsync().ConfigureAwait(false) && reader.Depth > channelDepth)
-                {
-                    if (reader.NodeType == XmlNodeType.Element && reader.Name == "display-name" && channelId.Length > 0)
-                    {
-                        string displayName = await reader.ReadElementContentAsStringAsync().ConfigureAwait(false);
-                        if (displayName.Length == 0)
-                        {
-                            continue;
-                        }
-
-                        if (!namesById.TryGetValue(channelId, out List<string>? names))
-                        {
-                            names = [];
-                            namesById[channelId] = names;
-                        }
-
-                        names.Add(displayName);
-                    }
-                }
-
                 continue;
             }
 
@@ -260,22 +233,6 @@ public sealed class XmltvGuide : IDisposable
                 StartLocalTime = DateTime.SpecifyKind(start.ToLocalTime(), DateTimeKind.Unspecified),
                 Title = title,
             });
-        }
-
-        foreach (KeyValuePair<string, List<string>> pair in namesById)
-        {
-            if (!index.TryGetValue(pair.Key, out List<EpgInfo>? programmes))
-            {
-                continue;
-            }
-
-            foreach (string displayName in pair.Value)
-            {
-                if (!index.ContainsKey(displayName))
-                {
-                    index[displayName] = programmes;
-                }
-            }
         }
 
         return index;

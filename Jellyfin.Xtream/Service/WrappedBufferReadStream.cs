@@ -26,15 +26,19 @@ public class WrappedBufferReadStream : Stream
 {
     private readonly WrappedBufferStream _sourceBuffer;
 
+    private readonly Func<bool>? _stillOpen;
+
     private readonly long _initialReadHead;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WrappedBufferReadStream"/> class.
     /// </summary>
     /// <param name="sourceBuffer">The source buffer to read from.</param>
-    public WrappedBufferReadStream(WrappedBufferStream sourceBuffer)
+    /// <param name="stillOpen">When set, a false result ends this reader.</param>
+    public WrappedBufferReadStream(WrappedBufferStream sourceBuffer, Func<bool>? stillOpen = null)
     {
         _sourceBuffer = sourceBuffer;
+        _stillOpen = stillOpen;
         _initialReadHead = Math.Max(0, sourceBuffer.TotalBytesWritten - (sourceBuffer.BufferSize / 2));
         ReadHead = _initialReadHead;
     }
@@ -74,20 +78,21 @@ public class WrappedBufferReadStream : Stream
     {
         long gap = _sourceBuffer.TotalBytesWritten - ReadHead;
 
-        // We cannot return with 0 bytes read, as that indicates the end of the stream has been reached
         while (gap == 0)
         {
+            if (_stillOpen is not null && !_stillOpen())
+            {
+                return 0;
+            }
+
             Thread.Sleep(1);
             gap = _sourceBuffer.TotalBytesWritten - ReadHead;
         }
 
         if (gap > _sourceBuffer.BufferSize)
         {
-            // TODO: design good handling method.
-            // Options:
-            // - throw exception
-            // - skip to buffer.Position+1 to only read 'up-to-date' bytes.
-            throw new IOException("Reader cannot keep up");
+            ReadHead = _sourceBuffer.TotalBytesWritten - (_sourceBuffer.BufferSize / 2);
+            gap = _sourceBuffer.TotalBytesWritten - ReadHead;
         }
 
         // The number of bytes that can be copied.

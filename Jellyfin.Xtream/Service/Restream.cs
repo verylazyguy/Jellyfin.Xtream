@@ -39,12 +39,9 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
     /// </summary>
     public const string TunerHost = "Xtream-Restream";
 
-    private static readonly HttpStatusCode[] _redirects = [
-        HttpStatusCode.Moved,
-        HttpStatusCode.MovedPermanently,
-        HttpStatusCode.PermanentRedirect,
-        HttpStatusCode.Redirect,
-    ];
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Feed> Feeds = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Restream> Active = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly WrappedBufferStream _buffer;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -53,7 +50,6 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
     private readonly string _url;
 
     private Task? _copyTask;
-    private Stream? _inputStream;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="Restream"/> class.
@@ -68,7 +64,7 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
         _logger = logger;
         MediaSource = mediaSource;
 
-        _buffer = new WrappedBufferStream(16 * 1024 * 1024); // 16MiB
+        _buffer = new WrappedBufferStream(64 * 1024 * 1024);
         _tokenSource = new CancellationTokenSource();
 
         OriginalStreamId = MediaSource.Id;
@@ -100,62 +96,68 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
     public string UniqueId { get; init; }
 
     /// <inheritdoc />
-    public async Task Open(CancellationToken openCancellationToken)
+    public Task Open(CancellationToken openCancellationToken)
     {
-        if (_inputStream != null)
+        _ = openCancellationToken;
+        if (_copyTask != null)
         {
             _logger.LogWarning("Restream for channel {ChannelId} is already open.", MediaSource.Id);
-            return;
+            return Task.CompletedTask;
         }
 
-        string channelId = MediaSource.Id;
-        _logger.LogInformation("Starting restream for channel {ChannelId}.", channelId);
+        Active[MediaSource.Id] = this;
+        _logger.LogInformation("Starting restream for channel {ChannelId}.", MediaSource.Id);
+        _copyTask = PumpAsync(_tokenSource.Token);
+        return Task.CompletedTask;
+    }
 
-        // Response stream is disposed manually.
-        HttpResponseMessage response = await _httpClientFactory.CreateClient(NamedClient.Default)
-            .GetAsync(_url, HttpCompletionOption.ResponseHeadersRead, openCancellationToken)
-            .ConfigureAwait(true);
-        _logger.LogDebug("Stream for channel {ChannelId} using url {Url}", channelId, _url);
-
-        // Handle a manual redirect in the case of a HTTPS to HTTP downgrade.
-        if (_redirects.Contains(response.StatusCode))
+    private async Task PumpAsync(CancellationToken cancellationToken)
+    {
+        Stream feed = OpenFeed(MediaSource.Id, _url);
+        try
         {
-            _logger.LogDebug("Stream for channel {ChannelId} redirected to url {Url}", channelId, response.Headers.Location);
-            response = await _httpClientFactory.CreateClient(NamedClient.Default)
-                .GetAsync(response.Headers.Location, HttpCompletionOption.ResponseHeadersRead, openCancellationToken)
-                .ConfigureAwait(true);
+            await feed.CopyToAsync(_buffer, cancellationToken).ConfigureAwait(false);
         }
-
-        _inputStream = await response.Content.ReadAsStreamAsync(CancellationToken.None).ConfigureAwait(false);
-        _copyTask = _inputStream.CopyToAsync(_buffer, _tokenSource.Token)
-            .ContinueWith(
-                (Task t) =>
-                {
-                    _logger.LogInformation("Restream for channel {ChannelId} finished with state {Status}", MediaSource.Id, t.Status);
-                    _inputStream.Close();
-                    _inputStream = null;
-                },
-                CancellationToken.None,
-                TaskContinuationOptions.None,
-                TaskScheduler.Default);
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            await feed.DisposeAsync().ConfigureAwait(false);
+            Active.TryRemove(MediaSource.Id, out _);
+            _copyTask = null;
+        }
     }
 
     /// <inheritdoc />
     public async Task Close()
     {
+        Active.TryRemove(MediaSource.Id, out _);
         if (_copyTask == null)
         {
-            throw new ArgumentNullException("copyTask");
+            return;
         }
 
         await _tokenSource.CancelAsync().ConfigureAwait(false);
         await _copyTask.ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Returns a reader for an already open live stream, so a recording does not open a second connection.
+    /// </summary>
+    /// <param name="mediaSourceId">The media source id.</param>
+    /// <returns>The reader, or null when nobody is watching.</returns>
+    public static Stream? SharedReader(string mediaSourceId)
+    {
+        return Active.TryGetValue(mediaSourceId, out Restream? restream)
+            ? new WrappedBufferReadStream(restream._buffer, () => restream._copyTask != null)
+            : null;
+    }
+
     /// <inheritdoc />
     public Stream GetStream()
     {
-        if (_inputStream == null)
+        if (_copyTask == null)
         {
             _logger.LogWarning("Restream for channel {ChannelId} was not opened.", MediaSource.Id);
             _ = Open(CancellationToken.None);
@@ -173,7 +175,7 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
     {
         if (disposing)
         {
-            _inputStream?.Dispose();
+            Active.TryRemove(MediaSource.Id, out _);
             _buffer.Dispose();
             _tokenSource.Dispose();
         }
@@ -192,5 +194,157 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
         // and prevent finalization code for this object
         // from executing a second time.
         GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// Opens the one panel connection for this channel and returns a reader.
+    /// </summary>
+    /// <param name="key">The media source id.</param>
+    /// <param name="panelUrl">The panel stream URL.</param>
+    /// <returns>A reader. Disposing it releases the connection when nobody else is using it.</returns>
+    public static Stream OpenFeed(string key, string panelUrl)
+    {
+        Feed feed = Feeds.GetOrAdd(key, _ => new Feed(panelUrl));
+        feed.Increment();
+        return new FeedStream(feed, key);
+    }
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "Stopped when the last reader leaves.")]
+    private sealed class Feed
+    {
+        private readonly WrappedBufferStream _buffer = new(64 * 1024 * 1024);
+        private readonly CancellationTokenSource _cts = new();
+        private int _refs;
+
+        public Feed(string url)
+        {
+            _ = Run(url, _cts.Token);
+        }
+
+        public WrappedBufferStream Buffer => _buffer;
+
+        public bool IsOpen => !_cts.IsCancellationRequested;
+
+        public void Increment()
+        {
+            Interlocked.Increment(ref _refs);
+        }
+
+        public int Decrement()
+        {
+            return Interlocked.Decrement(ref _refs);
+        }
+
+        public void Stop()
+        {
+            _cts.Cancel();
+        }
+
+        private async Task Run(string url, CancellationToken cancellationToken)
+        {
+            using HttpClient client = new() { Timeout = Timeout.InfiniteTimeSpan };
+            string userAgent = Plugin.Instance.Configuration.UserAgent;
+            if (string.IsNullOrWhiteSpace(userAgent))
+            {
+                userAgent = "IPTVSmartersPro";
+            }
+
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", userAgent);
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    using HttpResponseMessage response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                    response.EnsureSuccessStatusCode();
+                    Stream input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+                    await using (input.ConfigureAwait(false))
+                    {
+                        await input.CopyToAsync(_buffer, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception)
+                {
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private sealed class FeedStream : Stream
+    {
+        private readonly WrappedBufferReadStream _inner;
+        private readonly string _key;
+        private int _released;
+
+        public FeedStream(Feed feed, string key)
+        {
+            _inner = new WrappedBufferReadStream(feed.Buffer, () => feed.IsOpen);
+            _key = key;
+        }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => _inner.Position;
+            set
+            {
+            }
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            return _inner.Read(buffer, offset, count);
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            throw new NotSupportedException();
+        }
+
+        public override void SetLength(long value)
+        {
+            throw new NotSupportedException();
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            throw new NotSupportedException();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                _inner.Dispose();
+                if (Feeds.TryGetValue(_key, out Feed? feed) && feed.Decrement() <= 0 && Feeds.TryRemove(_key, out _))
+                {
+                    feed.Stop();
+                }
+            }
+
+            base.Dispose(disposing);
+        }
     }
 }

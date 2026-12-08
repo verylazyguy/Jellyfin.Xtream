@@ -24,6 +24,7 @@ using Jellyfin.Xtream.Client;
 using Jellyfin.Xtream.Client.Models;
 using Jellyfin.Xtream.Service;
 using MediaBrowser.Controller;
+using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.LiveTv;
 using MediaBrowser.Model.Dto;
@@ -43,12 +44,11 @@ namespace Jellyfin.Xtream;
 /// <param name="logger">Instance of the <see cref="ILogger"/> interface.</param>
 /// <param name="memoryCache">Instance of the <see cref="IMemoryCache"/> interface.</param>
 /// <param name="xtreamClient">Instance of the <see cref="IXtreamClient"/> interface.</param>
+/// <param name="library">The library manager.</param>
 /// <param name="timerStore">The timer store.</param>
 /// <param name="recordingScheduler">The recording scheduler.</param>
-public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory httpClientFactory, ILogger<LiveTvService> logger, IMemoryCache memoryCache, IXtreamClient xtreamClient, TimerStore timerStore, RecordingScheduler recordingScheduler) : ILiveTvService, ISupportsDirectStreamProvider
+public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory httpClientFactory, ILogger<LiveTvService> logger, IMemoryCache memoryCache, IXtreamClient xtreamClient, ILibraryManager library, TimerStore timerStore, RecordingScheduler recordingScheduler) : ILiveTvService, ISupportsDirectStreamProvider
 {
-    private DateTime _lastSeriesExpandUtc;
-
     /// <inheritdoc />
     public string Name => "Xtream Live";
 
@@ -106,11 +106,37 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
             return Task.CompletedTask;
         }
 
-        if (timerStore.GetTimers().Any(timer =>
+        TimerInfo? slot = timerStore.GetTimers().FirstOrDefault(timer =>
             string.Equals(timer.ChannelId, info.ChannelId, StringComparison.OrdinalIgnoreCase)
+            && timer.StartDate != default
             && Math.Abs((timer.StartDate - info.StartDate).TotalMinutes) < 2
-            && timer.Status is not MediaBrowser.Model.LiveTv.RecordingStatus.Cancelled))
+            && timer.Status is MediaBrowser.Model.LiveTv.RecordingStatus.New or MediaBrowser.Model.LiveTv.RecordingStatus.InProgress);
+        if (slot is not null)
         {
+            if (!string.IsNullOrEmpty(info.ProgramId))
+            {
+                slot.ProgramId = info.ProgramId;
+            }
+
+            if (!string.IsNullOrEmpty(info.SeriesTimerId))
+            {
+                slot.SeriesTimerId = info.SeriesTimerId;
+                slot.IsSeries = true;
+            }
+
+            if (!string.IsNullOrEmpty(info.ShowId))
+            {
+                slot.ShowId = info.ShowId;
+            }
+
+            string name = SeriesName(info.Name);
+            if (name.Length > 0)
+            {
+                slot.Name = name;
+            }
+
+            timerStore.UpsertTimer(slot);
+            logger.LogInformation("Timer already scheduled {TimerId} {Name} program {ProgramId} start {Start}", slot.Id, slot.Name, slot.ProgramId, slot.StartDate);
             recordingScheduler.NotifyTimersChanged();
             return Task.CompletedTask;
         }
@@ -142,19 +168,10 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
     }
 
     /// <inheritdoc />
-    public async Task<IEnumerable<TimerInfo>> GetTimersAsync(CancellationToken cancellationToken)
+    public Task<IEnumerable<TimerInfo>> GetTimersAsync(CancellationToken cancellationToken)
     {
-        if (DateTime.UtcNow - _lastSeriesExpandUtc > TimeSpan.FromMinutes(10))
-        {
-            _lastSeriesExpandUtc = DateTime.UtcNow;
-            foreach (SeriesTimerInfo series in timerStore.GetSeriesTimers())
-            {
-                await ExpandSeriesTimerAsync(series, cancellationToken).ConfigureAwait(false);
-            }
-        }
-
         recordingScheduler.NotifyTimersChanged();
-        return timerStore.GetTimers();
+        return Task.FromResult<IEnumerable<TimerInfo>>(timerStore.GetTimers());
     }
 
     /// <inheritdoc />
@@ -171,22 +188,60 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
             info.Id = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
         }
 
-        if (string.IsNullOrEmpty(info.SeriesId) && !string.IsNullOrEmpty(info.Name))
+        FillFromProgram(info);
+        info.Name = SeriesName(info.Name);
+        if (!string.IsNullOrEmpty(info.Name))
         {
             info.SeriesId = StreamService.GetShowId(info.Name);
         }
 
         timerStore.UpsertSeriesTimer(info);
-        await ExpandSeriesTimerAsync(info, cancellationToken).ConfigureAwait(false);
+        logger.LogInformation(
+            "Created series timer {SeriesTimerId} for {Name} channel {ChannelId} start {Start} program {ProgramId}",
+            info.Id,
+            info.Name,
+            info.ChannelId,
+            info.StartDate,
+            info.ProgramId);
+        if (info.StartDate != default && !string.IsNullOrEmpty(info.ChannelId))
+        {
+            await CreateTimerAsync(
+                new TimerInfo
+                {
+                    ChannelId = info.ChannelId,
+                    EndDate = info.EndDate == default ? info.StartDate.AddHours(1) : info.EndDate,
+                    Id = Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture),
+                    IsSeries = true,
+                    Name = string.IsNullOrWhiteSpace(info.Name) ? "Unknown" : info.Name,
+                    Overview = info.Overview,
+                    PostPaddingSeconds = info.PostPaddingSeconds,
+                    PrePaddingSeconds = info.PrePaddingSeconds,
+                    ProgramId = info.ProgramId,
+                    SeriesId = info.SeriesId,
+                    SeriesTimerId = info.Id,
+                    ShowId = info.SeriesId,
+                    StartDate = info.StartDate,
+                    Status = MediaBrowser.Model.LiveTv.RecordingStatus.New,
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        _ = ExpandSeriesTimerAsync(info, CancellationToken.None);
         recordingScheduler.NotifyTimersChanged();
     }
 
     /// <inheritdoc />
-    public async Task UpdateSeriesTimerAsync(SeriesTimerInfo info, CancellationToken cancellationToken)
+    public Task UpdateSeriesTimerAsync(SeriesTimerInfo info, CancellationToken cancellationToken)
     {
+        if (!string.IsNullOrEmpty(info.Name))
+        {
+            info.SeriesId = StreamService.GetShowId(info.Name);
+        }
+
         timerStore.UpsertSeriesTimer(info);
-        await ExpandSeriesTimerAsync(info, cancellationToken).ConfigureAwait(false);
         recordingScheduler.NotifyTimersChanged();
+        _ = ExpandSeriesTimerAsync(info, CancellationToken.None);
+        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -198,6 +253,8 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
 
     private async Task ExpandSeriesTimerAsync(SeriesTimerInfo series, CancellationToken cancellationToken)
     {
+        try
+        {
         foreach (ChannelInfo channel in await GetChannelsAsync(cancellationToken).ConfigureAwait(false))
         {
             if (!series.RecordAnyChannel
@@ -253,18 +310,81 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
                 await CreateTimerAsync(episode, cancellationToken).ConfigureAwait(false);
             }
         }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to expand series timer {SeriesTimerId} {Name}", series.Id, series.Name);
+        }
     }
 
     private static bool ProgramMatchesSeries(SeriesTimerInfo series, ProgramInfo program)
     {
-        if (!string.IsNullOrEmpty(series.SeriesId) && !string.IsNullOrEmpty(program.ShowId)
-            && string.Equals(series.SeriesId, program.ShowId, StringComparison.OrdinalIgnoreCase))
+        string seriesName = SeriesName(series.Name);
+        string programName = SeriesName(program.Name);
+        if (seriesName.Length > 0 && string.Equals(seriesName, programName, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        return !string.IsNullOrEmpty(series.Name)
-            && string.Equals(series.Name, program.Name, StringComparison.OrdinalIgnoreCase);
+        return !string.IsNullOrEmpty(series.SeriesId)
+            && !string.IsNullOrEmpty(program.ShowId)
+            && string.Equals(series.SeriesId, program.ShowId, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string SeriesName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = name.Trim();
+        return trimmed.StartsWith("Live: ", StringComparison.OrdinalIgnoreCase)
+            ? trimmed["Live: ".Length..].Trim()
+            : trimmed;
+    }
+
+    private void FillFromProgram(SeriesTimerInfo info)
+    {
+        if (string.IsNullOrEmpty(info.ProgramId) || !Guid.TryParse(info.ProgramId, out Guid programId))
+        {
+            return;
+        }
+
+        if (library.GetItemById(programId) is not LiveTvProgram program)
+        {
+            return;
+        }
+
+        if (info.StartDate == default)
+        {
+            info.StartDate = program.StartDate;
+        }
+
+        if (info.EndDate == default && program.EndDate.HasValue)
+        {
+            info.EndDate = program.EndDate.Value;
+        }
+
+        if (string.IsNullOrEmpty(info.ChannelId) && program.ChannelId != Guid.Empty)
+        {
+            BaseItem? channel = library.GetItemById(program.ChannelId);
+            if (!string.IsNullOrEmpty(channel?.ExternalId))
+            {
+                info.ChannelId = channel.ExternalId;
+            }
+        }
+
+        if (!string.IsNullOrEmpty(program.ExternalId))
+        {
+            info.ProgramId = program.ExternalId;
+        }
+
+        string name = SeriesName(program.Name);
+        if (name.Length > 0)
+        {
+            info.Name = name;
+        }
     }
 
     /// <inheritdoc />
@@ -285,16 +405,38 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
     }
 
     /// <inheritdoc />
-    public async Task<List<MediaSourceInfo>> GetChannelStreamMediaSources(string channelId, CancellationToken cancellationToken)
+    public Task<List<MediaSourceInfo>> GetChannelStreamMediaSources(string channelId, CancellationToken cancellationToken)
     {
-        MediaSourceInfo source = await GetChannelStream(channelId, string.Empty, cancellationToken).ConfigureAwait(false);
-        return [source];
+        return Task.FromResult(new List<MediaSourceInfo> { LiveSource(channelId, false), LiveSource(channelId, true) });
     }
 
     /// <inheritdoc />
     public Task<MediaSourceInfo> GetChannelStream(string channelId, string streamId, CancellationToken cancellationToken)
     {
-        throw new NotImplementedException();
+        return Task.FromResult(LiveSource(channelId, false));
+    }
+
+    private MediaSourceInfo LiveSource(string channelId, bool hls)
+    {
+        Guid guid = Guid.Parse(channelId);
+        StreamService.FromGuid(guid, out int prefix, out int streamId, out int _, out int _);
+        if (prefix != StreamService.LiveTvPrefix)
+        {
+            throw new ArgumentException("Unsupported channel");
+        }
+
+        MediaSourceInfo source = Plugin.Instance.StreamService.GetMediaSourceInfo(StreamType.Live, streamId);
+        source.SupportsTranscoding = true;
+        source.Path = appHost.GetSmartApiUrl(System.Net.IPAddress.Any).TrimEnd('/') + "/Xtream/Live/" + channelId;
+        source.Container = "ts";
+        if (hls)
+        {
+            source.Id += "-hls";
+            source.Name = "HLS";
+            source.Container = "hls";
+        }
+
+        return source;
     }
 
     /// <inheritdoc />
@@ -344,6 +486,7 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
 
                 foreach (EpgInfo epg in epgs.Listings ?? [])
                 {
+                    string showId = StreamService.GetShowId(epg.Title);
                     items.Add(new()
                     {
                         Id = StreamService.ToGuid(StreamService.EpgPrefix, streamId, epg.Id, 0).ToString(),
@@ -354,7 +497,8 @@ public class LiveTvService(IServerApplicationHost appHost, IHttpClientFactory ht
                         Overview = string.IsNullOrEmpty(epg.Description) ? streamUrl : epg.Description + "\n\n" + streamUrl,
                         IsMovie = false,
                         IsSeries = true,
-                        ShowId = StreamService.GetShowId(epg.Title),
+                        SeriesId = showId,
+                        ShowId = showId,
                     });
                 }
 

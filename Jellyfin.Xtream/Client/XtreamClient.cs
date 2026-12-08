@@ -173,47 +173,89 @@ public class XtreamClient(HttpClient client, ILogger<XtreamClient> logger) : IDi
 
     public async Task<EpgListings> GetEpgInfoAsync(ConnectionInfo connectionInfo, int streamId, CancellationToken cancellationToken)
     {
-        EpgListings table = await FetchEpgAsync(connectionInfo, streamId, "get_simple_data_table", cancellationToken).ConfigureAwait(false);
-        if (table.Listings.Count > 0)
-        {
-            return table;
-        }
-
-        EpgListings shortEpg = await FetchEpgAsync(connectionInfo, streamId, "get_short_epg&limit=300", cancellationToken).ConfigureAwait(false);
-        if (shortEpg.Listings.Count > 0)
-        {
-            return shortEpg;
-        }
-
-        return await _xmltvGuide.GetAsync(
+        EpgListings xmltv = await _xmltvGuide.GetAsync(
             connectionInfo,
             client.DefaultRequestHeaders.UserAgent.ToString(),
             streamId,
             token => GetLiveStreamsAsync(connectionInfo, token),
             cancellationToken).ConfigureAwait(false);
+        EpgListings table = await FetchEpgAsync(connectionInfo, streamId, "get_simple_data_table", cancellationToken).ConfigureAwait(false);
+        if (CoversNow(table))
+        {
+            return table;
+        }
+
+        EpgListings shortEpg = await FetchEpgAsync(connectionInfo, streamId, "get_short_epg&limit=300", cancellationToken).ConfigureAwait(false);
+        if (CoversNow(shortEpg))
+        {
+            return shortEpg;
+        }
+
+        if (CoversNow(xmltv))
+        {
+            return xmltv;
+        }
+
+        if (table.Listings.Count > 0)
+        {
+            return table;
+        }
+
+        return shortEpg.Listings.Count > 0 ? shortEpg : xmltv;
+    }
+
+    private static bool CoversNow(EpgListings listings)
+    {
+        DateTime start = DateTime.UtcNow.AddHours(-2);
+        DateTime end = DateTime.UtcNow.AddHours(12);
+        return listings.Listings.Any(epg => epg.End > start && epg.Start < end);
     }
 
     private async Task<EpgListings> FetchEpgAsync(ConnectionInfo connectionInfo, int streamId, string action, CancellationToken cancellationToken)
     {
-        Uri uri = new(connectionInfo.BaseUrl + $"/player_api.php?username={connectionInfo.UserName}&password={connectionInfo.Password}&action={action}&stream_id={streamId}");
-        string json = (await client.GetStringAsync(uri, cancellationToken).ConfigureAwait(false)).Trim();
-        if (json.Length == 0)
+        try
         {
+            Uri uri = new(connectionInfo.BaseUrl + $"/player_api.php?username={connectionInfo.UserName}&password={connectionInfo.Password}&action={action}&stream_id={streamId}");
+            string json = (await client.GetStringAsync(uri, cancellationToken).ConfigureAwait(false)).Trim();
+            if (json.Length == 0 || json[0] == '<')
+            {
+                return new EpgListings();
+            }
+
+            List<EpgInfo> listings = json[0] == '['
+                ? JsonConvert.DeserializeObject<List<EpgInfo>>(json, _serializerSettings) ?? []
+                : JsonConvert.DeserializeObject<EpgListings>(json, _serializerSettings)?.Listings?.ToList() ?? [];
+            foreach (EpgInfo epg in listings)
+            {
+                if (epg.Start.Year < 2000 && epg.StartLocalTime.Year > 2000)
+                {
+                    epg.Start = DateTime.SpecifyKind(epg.StartLocalTime, DateTimeKind.Local).ToUniversalTime();
+                }
+
+                if (epg.End.Year < 2000 && epg.EndLocalTime.Year > 2000)
+                {
+                    epg.End = DateTime.SpecifyKind(epg.EndLocalTime, DateTimeKind.Local).ToUniversalTime();
+                }
+
+                if (epg.Start.Year > 2100)
+                {
+                    epg.Start = DateTime.UnixEpoch.AddMilliseconds((long)(epg.Start - DateTime.UnixEpoch).TotalSeconds);
+                }
+
+                if (epg.End.Year > 2100)
+                {
+                    epg.End = DateTime.UnixEpoch.AddMilliseconds((long)(epg.End - DateTime.UnixEpoch).TotalSeconds);
+                }
+            }
+
+            listings.RemoveAll(epg => epg.Start.Year < 2000 || epg.End <= epg.Start);
+            return new EpgListings { Listings = listings };
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException)
+        {
+            logger.LogDebug(ex, "Xtream {Action} failed for stream {StreamId}", action, streamId);
             return new EpgListings();
         }
-
-        if (json[0] == '[')
-        {
-            List<EpgInfo>? listings = JsonConvert.DeserializeObject<List<EpgInfo>>(json, _serializerSettings);
-            return listings is null || listings.Count == 0
-                ? new EpgListings()
-                : new EpgListings { Listings = listings };
-        }
-
-        EpgListings? parsed = JsonConvert.DeserializeObject<EpgListings>(json, _serializerSettings);
-        return parsed?.Listings is null || parsed.Listings.Count == 0
-            ? parsed ?? new EpgListings()
-            : parsed;
     }
 
     /// <summary>

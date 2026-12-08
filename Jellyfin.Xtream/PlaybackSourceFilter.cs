@@ -15,6 +15,7 @@
 
 using System;
 using System.Threading.Tasks;
+using Jellyfin.Xtream.Service;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using Microsoft.AspNetCore.Builder;
@@ -61,7 +62,18 @@ public sealed class PlaybackSourceFilter(ILibraryManager library, ILogger<Playba
             return await AnswerPlaybackInfoAsync(context, parts).ConfigureAwait(false);
         }
 
-        int videos = Array.IndexOf(parts, "Videos");
+        int videos = Array.FindIndex(parts, part => part.Equals("videos", StringComparison.OrdinalIgnoreCase));
+        if (videos >= 0 && videos + 2 < parts.Length
+            && parts[videos + 2].StartsWith("live.m3u8", StringComparison.OrdinalIgnoreCase)
+            && Guid.TryParse(parts[videos + 1], out Guid liveItemId)
+            && LiveExternalId(liveItemId) is string externalId)
+        {
+            string hls = "/Xtream/Hls/" + externalId + "/index.m3u8";
+            context.Response.Redirect(hls);
+            logger.LogInformation("Xtream redirected live HLS {ItemId} to {Url}", liveItemId, hls);
+            return true;
+        }
+
         int stream = Array.FindIndex(parts, part => part.StartsWith("stream", StringComparison.OrdinalIgnoreCase));
         if (videos < 0 || videos + 1 >= parts.Length || stream < 0 || !Guid.TryParse(parts[videos + 1], out Guid itemId))
         {
@@ -137,6 +149,28 @@ public sealed class PlaybackSourceFilter(ILibraryManager library, ILogger<Playba
             || agent.Contains("iPad", StringComparison.OrdinalIgnoreCase)
             || agent.Contains("CFNetwork", StringComparison.OrdinalIgnoreCase);
         return agent.Contains("Mozilla", StringComparison.OrdinalIgnoreCase) && !ios ? "mp4" : ios ? "hls" : "ts";
+    }
+
+    private static bool IsLive(Guid id)
+    {
+        StreamService.FromGuid(id, out int prefix, out int _, out int _, out int _);
+        return prefix == StreamService.LiveTvPrefix;
+    }
+
+    private string? LiveExternalId(Guid itemId)
+    {
+        if (IsLive(itemId))
+        {
+            return itemId.ToString();
+        }
+
+        BaseItem? item = library.GetItemById(itemId);
+        if (item?.ExternalId is string external && Guid.TryParse(external, out Guid externalId) && IsLive(externalId))
+        {
+            return external;
+        }
+
+        return null;
     }
 
     private BaseItem? XtreamItem(Guid itemId)

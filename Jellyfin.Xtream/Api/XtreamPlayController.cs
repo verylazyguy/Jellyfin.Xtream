@@ -221,6 +221,10 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
 
             return await FirstCatchupAsync(i1, start, duration, cancellationToken).ConfigureAwait(false);
         }
+        else if (prefix == StreamService.LiveTvPrefix)
+        {
+            return $"{Request.Scheme}://{Request.Host}/Xtream/Live/{id}";
+        }
         else
         {
             return null;
@@ -300,6 +304,29 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
     }
 
     /// <summary>
+    /// Streams a live channel from the single shared panel connection.
+    /// </summary>
+    /// <param name="id">The live channel id.</param>
+    /// <returns>The shared MPEG-TS stream.</returns>
+    [HttpGet("Live/{id}")]
+    public IActionResult Live(string id)
+    {
+        if (!Guid.TryParse(id, out Guid guid))
+        {
+            return NotFound();
+        }
+
+        StreamService.FromGuid(guid, out int prefix, out int streamId, out int _, out int _);
+        if (prefix != StreamService.LiveTvPrefix)
+        {
+            return NotFound();
+        }
+
+        MediaSourceInfo source = Plugin.Instance.StreamService.GetMediaSourceInfo(StreamType.Live, streamId);
+        return File(Restream.OpenFeed(source.Id, source.Path), "video/mp2t");
+    }
+
+    /// <summary>
     /// Serves the HLS playlist and segments used by iOS.
     /// </summary>
     /// <param name="id">The channel item id.</param>
@@ -329,7 +356,7 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
         }
 
         string path = Path.Combine(dir, file);
-        for (int i = 0; i < 50 && !System.IO.File.Exists(path); i++)
+        for (int i = 0; i < 150 && !System.IO.File.Exists(path); i++)
         {
             await Task.Delay(100, cancellationToken).ConfigureAwait(false);
         }

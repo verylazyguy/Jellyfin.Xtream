@@ -36,14 +36,6 @@ namespace Jellyfin.Xtream.Service;
 /// </summary>
 public class RecordingScheduler : IDisposable
 {
-    private static readonly HttpStatusCode[] Redirects =
-    [
-        HttpStatusCode.Moved,
-        HttpStatusCode.MovedPermanently,
-        HttpStatusCode.PermanentRedirect,
-        HttpStatusCode.Redirect,
-    ];
-
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _recordings = new(StringComparer.OrdinalIgnoreCase);
     private readonly IApplicationPaths _applicationPaths;
     private readonly IConfigurationManager _configurationManager;
@@ -279,46 +271,18 @@ public class RecordingScheduler : IDisposable
             {
                 while (DateTime.UtcNow < endUtc && !cts.IsCancellationRequested)
                 {
+                    Stream shared = Restream.OpenFeed(source.Id, source.Path);
+                    _logger.LogInformation("Xtream recording {Name} is reading the shared live stream", info.Name);
                     try
                     {
-                        HttpResponseMessage response = await _httpClient
-                            .GetAsync(source.Path, HttpCompletionOption.ResponseHeadersRead, cts.Token)
-                            .ConfigureAwait(false);
-                        try
+                        await using (shared.ConfigureAwait(false))
                         {
-                            if (Redirects.Contains(response.StatusCode) && response.Headers.Location is not null)
+                            FileStream sharedOutput = new(path, mode, FileAccess.Write, FileShare.Read);
+                            await using (sharedOutput.ConfigureAwait(false))
                             {
-                                Uri location = response.Headers.Location;
-                                response.Dispose();
-                                response = await _httpClient
-                                    .GetAsync(location, HttpCompletionOption.ResponseHeadersRead, cts.Token)
-                                    .ConfigureAwait(false);
-                            }
-
-                            response.EnsureSuccessStatusCode();
-                            Stream input = await response.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
-                            await using (input.ConfigureAwait(false))
-                            {
-                                FileStream output = new(path, mode, FileAccess.Write, FileShare.Read);
-                                await using (output.ConfigureAwait(false))
-                                {
-                                    await input.CopyToAsync(output, cts.Token).ConfigureAwait(false);
-                                }
+                                await shared.CopyToAsync(sharedOutput, cts.Token).ConfigureAwait(false);
                             }
                         }
-                        finally
-                        {
-                            response.Dispose();
-                        }
-
-                        mode = FileMode.Append;
-                        if (DateTime.UtcNow >= endUtc)
-                        {
-                            break;
-                        }
-
-                        _logger.LogWarning("Xtream recording {Name} disconnected; appending to {Path}", info.Name, path);
-                        await Task.Delay(TimeSpan.FromSeconds(5), cts.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException)
                     {
@@ -329,7 +293,10 @@ public class RecordingScheduler : IDisposable
                         _logger.LogWarning(ex, "Xtream recording {Name} interrupted; retrying the same file", info.Name);
                         mode = File.Exists(path) ? FileMode.Append : FileMode.Create;
                         await Task.Delay(TimeSpan.FromSeconds(5), cts.Token).ConfigureAwait(false);
+                        continue;
                     }
+
+                    mode = FileMode.Append;
                 }
             }
             finally

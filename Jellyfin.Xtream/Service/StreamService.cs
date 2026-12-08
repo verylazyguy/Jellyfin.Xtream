@@ -444,15 +444,15 @@ public partial class StreamService(IXtreamClient xtreamClient)
                     ColorRange = videoInfo?.ColorRange,
                     ColorSpace = videoInfo?.ColorSpace,
                     ColorTransfer = videoInfo?.ColorTransfer,
-                    Height = videoInfo?.Height,
+                    Height = videoInfo?.Height is > 0 ? videoInfo.Height : 1080,
                     Index = knownVideo ? videoInfo!.Index : 0,
                     IsAVC = videoInfo?.IsAVC,
                     IsInterlaced = false,
                     Level = videoInfo?.Level,
-                    PixelFormat = videoInfo?.PixelFormat,
+                    PixelFormat = string.IsNullOrEmpty(videoInfo?.PixelFormat) ? "yuv420p" : videoInfo.PixelFormat,
                     Profile = videoInfo?.Profile,
                     Type = MediaStreamType.Video,
-                    Width = videoInfo?.Width,
+                    Width = videoInfo?.Width is > 0 ? videoInfo.Width : 1920,
                 },
                 new()
                 {

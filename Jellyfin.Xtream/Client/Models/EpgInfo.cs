@@ -46,6 +46,9 @@ public class EpgInfo
     [JsonProperty("stop_timestamp")]
     public DateTime End { get; set; }
 
+    [JsonProperty("end")]
+    public DateTime EndLocalTime { get; set; }
+
     [JsonConverter(typeof(Base64Converter))]
     [JsonProperty("description")]
     public string Description { get; set; } = string.Empty;
