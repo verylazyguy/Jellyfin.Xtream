@@ -14,6 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -42,16 +43,45 @@ namespace Jellyfin.Xtream.Api;
 [Route("Xtream")]
 public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamClient xtreamClient, IMediaEncoder encoder, Service.TimerStore timerStore) : ControllerBase
 {
+    private static readonly ConcurrentDictionary<string, VodJob> VodJobs = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Stops every VOD encoder this plugin started.
+    /// </summary>
+    public static void StopVodJobs()
+    {
+        foreach (string id in VodJobs.Keys)
+        {
+            if (!VodJobs.TryRemove(id, out VodJob? job))
+            {
+                continue;
+            }
+
+            try
+            {
+                job.Process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            job.Process.Dispose();
+            Service.ConnectionLimit.Release("play:" + id);
+        }
+    }
+
     /// <summary>
     /// Streams a channel item.
     /// </summary>
     /// <param name="id">The channel item id.</param>
     /// <param name="mp4">When non-zero, remux the stream to fragmented mp4.</param>
     /// <param name="ts">When non-zero, remux the stream to MPEG-TS.</param>
+    /// <param name="download">When non-zero, send the file as a download.</param>
+    /// <param name="name">The download file name.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The upstream stream.</returns>
     [HttpGet("Play/{id}")]
-    public async Task<IActionResult> Play(string id, [FromQuery] int mp4, [FromQuery] int ts, CancellationToken cancellationToken)
+    public async Task<IActionResult> Play(string id, [FromQuery] int mp4, [FromQuery] int ts, [FromQuery] int download, [FromQuery] string? name, CancellationToken cancellationToken)
     {
         string? upstream = await GetUpstreamAsync(id, cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrEmpty(upstream))
@@ -61,6 +91,19 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
 
         bool local = upstream.Contains("/Xtream/Live/", StringComparison.Ordinal) || upstream.Contains("/Xtream/Timeshift/", StringComparison.Ordinal);
         string slot = "play:" + id;
+        if (!local && Service.ConnectionLimit.IsHeld(slot))
+        {
+            for (int i = 0; i < 20 && Service.ConnectionLimit.IsHeld(slot); i++)
+            {
+                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (Service.ConnectionLimit.IsHeld(slot))
+            {
+                return StatusCode(StatusCodes.Status409Conflict, "Xtream stream is already open");
+            }
+        }
+
         if (!local && !await Service.ConnectionLimit.TryAcquireAsync(slot, cancellationToken).ConfigureAwait(false))
         {
             return StatusCode(StatusCodes.Status429TooManyRequests, "Xtream connection limit reached");
@@ -68,15 +111,36 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
 
         if (!local)
         {
+            Service.ConnectionLimit.Note(slot, "direct play " + id);
             HttpContext.Response.RegisterForDispose(new ReleaseSlot(slot));
         }
 
         ILogger<XtreamPlayController> logger = HttpContext.RequestServices.GetRequiredService<ILogger<XtreamPlayController>>();
         string? ffmpeg = string.IsNullOrEmpty(encoder.EncoderPath) ? "ffmpeg" : encoder.EncoderPath;
         logger.LogInformation("Xtream play {Id} mp4 {Mp4} ts {Ts} ffmpeg {Ffmpeg}", id, mp4, ts, ffmpeg);
-        if (mp4 != 0 || ts != 0)
+        if (download != 0)
         {
-            return Remux(upstream, ffmpeg, logger, ts != 0 ? "mpegts" : "mp4", cancellationToken);
+            string ext = "mp4";
+            if (Guid.TryParse(id, out Guid guid))
+            {
+                StreamService.FromGuid(guid, out int prefix, out int code, out int _, out int _);
+                if (prefix is StreamService.StreamPrefix or StreamService.EpisodePrefix)
+                {
+                    ext = ChannelPlayback.ExtensionFromCode(code);
+                }
+            }
+
+            string fileName = string.IsNullOrWhiteSpace(name) ? id : name;
+            foreach (char invalid in Path.GetInvalidFileNameChars())
+            {
+                fileName = fileName.Replace(invalid, '_');
+            }
+
+            HttpContext.Response.Headers.ContentDisposition = "attachment; filename=\"" + fileName + "." + ext + "\"";
+        }
+        else if (mp4 != 0 || ts != 0)
+        {
+            return Remux(upstream, ffmpeg, logger, ts != 0 ? "mpegts" : "mp4", slot, cancellationToken);
         }
 
         using HttpRequestMessage request = new(HttpMethod.Get, upstream);
@@ -91,20 +155,39 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
             request.Headers.TryAddWithoutValidation("Range", range.ToString());
         }
 
-        HttpResponseMessage response = await httpClientFactory.CreateClient()
-            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-            .ConfigureAwait(false);
+        HttpResponseMessage response;
+        try
+        {
+            response = await httpClientFactory.CreateClient()
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            if (!local)
+            {
+                Service.ConnectionLimit.Release(slot);
+            }
+
+            throw;
+        }
+
         if (!response.IsSuccessStatusCode && response.StatusCode != System.Net.HttpStatusCode.PartialContent)
         {
             response.Dispose();
+            if (!local)
+            {
+                Service.ConnectionLimit.Release(slot);
+            }
+
             return StatusCode((int)response.StatusCode);
         }
 
         HttpContext.Response.RegisterForDispose(response);
         HttpContext.Response.StatusCode = (int)response.StatusCode;
+        HttpContext.Response.Headers.AcceptRanges = "bytes";
         if (response.Content.Headers.ContentLength is long length)
         {
-            HttpContext.Response.Headers.AcceptRanges = "bytes";
             HttpContext.Response.ContentLength = length;
         }
 
@@ -117,7 +200,7 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
         return File(await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false), contentType);
     }
 
-    private FileStreamResult Remux(string upstream, string ffmpeg, ILogger logger, string format, CancellationToken cancellationToken)
+    private FileStreamResult Remux(string upstream, string ffmpeg, ILogger logger, string format, string slot, CancellationToken cancellationToken)
     {
         Process process = new()
         {
@@ -168,6 +251,8 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
         }
 
         process.StartInfo.ArgumentList.Add("pipe:1");
+        process.EnableRaisingEvents = true;
+        process.Exited += (_, _) => Service.ConnectionLimit.Release(slot);
         process.Start();
         _ = Task.Run(
             async () =>
@@ -237,6 +322,11 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
         }
         else if (prefix == StreamService.LiveTvPrefix)
         {
+            if (Service.Restream.TryRecordingFile(id, out _))
+            {
+                return $"{Request.Scheme}://{Request.Host}/Xtream/Timeshift/{id}";
+            }
+
             return $"{Request.Scheme}://{Request.Host}/Xtream/Live/{id}";
         }
         else
@@ -326,49 +416,52 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
     [HttpGet("Timeshift/{id}")]
     public async Task Timeshift(string id, CancellationToken cancellationToken)
     {
-        TimerInfo? timer = timerStore.GetTimers().FirstOrDefault(item =>
-            item.Status == MediaBrowser.Model.LiveTv.RecordingStatus.InProgress
-            && string.Equals(item.ChannelId, id, StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrEmpty(item.RecordingPath)
-            && System.IO.File.Exists(item.RecordingPath));
-        if (timer?.RecordingPath is null)
+        if (!Service.Restream.TryRecordingFile(id, out string? recordingPath))
+        {
+            TimerInfo? timer = timerStore.GetTimers().FirstOrDefault(item =>
+                item.Status == MediaBrowser.Model.LiveTv.RecordingStatus.InProgress
+                && string.Equals(item.ChannelId, id, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrEmpty(item.RecordingPath)
+                && System.IO.File.Exists(item.RecordingPath));
+            recordingPath = timer?.RecordingPath;
+        }
+
+        if (string.IsNullOrEmpty(recordingPath))
         {
             Response.StatusCode = StatusCodes.Status404NotFound;
             return;
         }
 
-        FileStream file = new(timer.RecordingPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        FileStream file = new(recordingPath!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         try
         {
         long length = file.Length;
         long start = 0;
-        string range = Request.Headers.Range.ToString();
-        if (range.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
+        string rangeHeader = Request.Headers.Range.ToString();
+        if (rangeHeader.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
         {
-            string startText = range["bytes=".Length..].Split('-')[0];
+            string startText = rangeHeader["bytes=".Length..].Split('-')[0];
             if (long.TryParse(startText, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long requested) && requested > 0)
             {
                 start = requested;
             }
         }
 
-        if (start >= length)
+        if (start > length)
         {
-            start = length;
+            start = 0;
         }
 
         file.Seek(start, SeekOrigin.Begin);
-        Response.StatusCode = StatusCodes.Status206PartialContent;
+        Response.StatusCode = StatusCodes.Status200OK;
         Response.ContentType = "video/mp2t";
-        Response.Headers.AcceptRanges = "bytes";
-        Response.Headers.ContentRange = "bytes " + start.ToString(System.Globalization.CultureInfo.InvariantCulture) + "-*/*";
         byte[] buffer = new byte[64 * 1024];
         while (!cancellationToken.IsCancellationRequested)
         {
             int read = await file.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
             if (read == 0)
             {
-                if (!timerStore.TryGetTimer(timer.Id, out TimerInfo? current) || current?.Status != MediaBrowser.Model.LiveTv.RecordingStatus.InProgress)
+                if (!Service.Restream.TryRecordingFile(id, out _))
                 {
                     break;
                 }
@@ -433,8 +526,30 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
         }
 
         string dir = Path.Combine(Path.GetTempPath(), "xtream-hls", id);
+        bool recording = Service.Restream.TryRecordingFile(id, out _);
+        string marker = Path.Combine(dir, "from-recording");
+        if (recording && !System.IO.File.Exists(marker))
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, true);
+            }
+
+            Directory.CreateDirectory(dir);
+            await System.IO.File.WriteAllTextAsync(marker, "1", cancellationToken).ConfigureAwait(false);
+        }
+
         Directory.CreateDirectory(dir);
-        if (!System.IO.File.Exists(Path.Combine(dir, "index.m3u8")))
+        if (Guid.TryParse(id, out Guid itemId))
+        {
+            StreamService.FromGuid(itemId, out int itemPrefix, out int _, out int _, out int _);
+            if (itemPrefix is StreamService.StreamPrefix or StreamService.EpisodePrefix)
+            {
+                return await VodHls(id, file, dir, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        if (recording || !System.IO.File.Exists(Path.Combine(dir, "index.m3u8")))
         {
             string? upstream = await GetUpstreamAsync(id, cancellationToken).ConfigureAwait(false);
             if (upstream is null)
@@ -469,6 +584,131 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
 
         string type = file.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) ? "application/vnd.apple.mpegurl" : "video/mp2t";
         return File(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite), type);
+    }
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA3003:Review code for file path injection vulnerabilities", Justification = "The id is a playback GUID and the file name is checked before use.")]
+    private async Task<IActionResult> VodHls(string id, string file, string dir, CancellationToken cancellationToken)
+    {
+        if (file.Equals("index.m3u8", StringComparison.OrdinalIgnoreCase))
+        {
+            long ticks = ChannelPlayback.TryDuration(id, out long noted) ? noted : TimeSpan.FromHours(3).Ticks;
+            int count = Math.Max(1, (int)Math.Ceiling(TimeSpan.FromTicks(ticks).TotalSeconds / 4));
+            System.Text.StringBuilder playlist = new();
+            playlist.AppendLine("#EXTM3U");
+            playlist.AppendLine("#EXT-X-VERSION:3");
+            playlist.AppendLine("#EXT-X-TARGETDURATION:10");
+            playlist.AppendLine("#EXT-X-PLAYLIST-TYPE:VOD");
+            for (int i = 0; i < count; i++)
+            {
+                playlist.AppendLine("#EXTINF:4.000,");
+                playlist.Append("seg").Append(i.ToString(System.Globalization.CultureInfo.InvariantCulture)).AppendLine(".ts");
+            }
+
+            playlist.AppendLine("#EXT-X-ENDLIST");
+            return Content(playlist.ToString(), "application/vnd.apple.mpegurl");
+        }
+
+        if (!file.StartsWith("seg", StringComparison.Ordinal) || !file.EndsWith(".ts", StringComparison.OrdinalIgnoreCase)
+            || !int.TryParse(file.AsSpan(3, file.Length - 6), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int index))
+        {
+            return NotFound();
+        }
+
+        string path = Path.Combine(dir, file);
+        if (!System.IO.File.Exists(path) || new FileInfo(path).Length == 0)
+        {
+            string? upstream = await GetUpstreamAsync(id, cancellationToken).ConfigureAwait(false);
+            if (upstream is null)
+            {
+                return NotFound();
+            }
+
+            EnsureVodEncoder(id, upstream, dir, index, force: false);
+            try
+            {
+                for (int i = 0; i < 90 && (!System.IO.File.Exists(path) || new FileInfo(path).Length == 0); i++)
+                {
+                    await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return StatusCode(StatusCodes.Status408RequestTimeout);
+            }
+        }
+
+        if (!System.IO.File.Exists(path) || new FileInfo(path).Length == 0)
+        {
+            return NotFound();
+        }
+
+        return File(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite), "video/mp2t");
+    }
+
+    private void EnsureVodEncoder(string id, string upstream, string dir, int index, bool force)
+    {
+        if (!force && VodJobs.TryGetValue(id, out VodJob? current) && current.StartIndex <= index && !current.Process.HasExited)
+        {
+            return;
+        }
+
+        if (VodJobs.TryRemove(id, out VodJob? old))
+        {
+            try
+            {
+                old.Process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            old.Process.Dispose();
+            Service.ConnectionLimit.Release("play:" + id);
+        }
+
+        if (!Service.ConnectionLimit.TryAcquireAsync("play:" + id, CancellationToken.None).GetAwaiter().GetResult())
+        {
+            return;
+        }
+
+        string ffmpeg = string.IsNullOrEmpty(encoder.EncoderPath) ? "ffmpeg" : encoder.EncoderPath;
+        string userAgent = string.IsNullOrWhiteSpace(Plugin.Instance.Configuration.UserAgent) ? "IPTVSmartersPro" : Plugin.Instance.Configuration.UserAgent;
+        Process process = new();
+        process.StartInfo.FileName = ffmpeg;
+        process.StartInfo.UseShellExecute = false;
+        process.StartInfo.RedirectStandardError = true;
+        process.StartInfo.ArgumentList.Add("-hide_banner");
+        process.StartInfo.ArgumentList.Add("-loglevel");
+        process.StartInfo.ArgumentList.Add("error");
+        if (index > 0)
+        {
+            process.StartInfo.ArgumentList.Add("-ss");
+            process.StartInfo.ArgumentList.Add((index * 4).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        process.StartInfo.ArgumentList.Add("-user_agent");
+        process.StartInfo.ArgumentList.Add(userAgent);
+        process.StartInfo.ArgumentList.Add("-i");
+        process.StartInfo.ArgumentList.Add(upstream);
+        process.StartInfo.ArgumentList.Add("-c");
+        process.StartInfo.ArgumentList.Add("copy");
+        process.StartInfo.ArgumentList.Add("-f");
+        process.StartInfo.ArgumentList.Add("hls");
+        process.StartInfo.ArgumentList.Add("-hls_time");
+        process.StartInfo.ArgumentList.Add("2");
+        process.StartInfo.ArgumentList.Add("-hls_list_size");
+        process.StartInfo.ArgumentList.Add("0");
+        process.StartInfo.ArgumentList.Add("-hls_flags");
+        process.StartInfo.ArgumentList.Add("split_by_time+independent_segments");
+        process.StartInfo.ArgumentList.Add("-start_number");
+        process.StartInfo.ArgumentList.Add(index.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        process.StartInfo.ArgumentList.Add("-hls_segment_filename");
+        process.StartInfo.ArgumentList.Add(Path.Combine(dir, "seg%d.ts"));
+        process.StartInfo.ArgumentList.Add(Path.Combine(dir, "generated.m3u8"));
+        process.EnableRaisingEvents = true;
+        process.Exited += (_, _) => Service.ConnectionLimit.Release("play:" + id);
+        process.Start();
+        VodJobs[id] = new VodJob(index, process);
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA3003:Review code for file path injection vulnerabilities", Justification = "The id is a playback GUID and the directory is under the temp path.")]
@@ -541,5 +781,12 @@ public class XtreamPlayController(IHttpClientFactory httpClientFactory, IXtreamC
         {
             Service.ConnectionLimit.Release(_slot);
         }
+    }
+
+    private sealed class VodJob(int startIndex, Process process)
+    {
+        public int StartIndex { get; } = startIndex;
+
+        public Process Process { get; } = process;
     }
 }

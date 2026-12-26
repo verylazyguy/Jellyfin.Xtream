@@ -35,11 +35,12 @@ public class WrappedBufferReadStream : Stream
     /// </summary>
     /// <param name="sourceBuffer">The source buffer to read from.</param>
     /// <param name="stillOpen">When set, a false result ends this reader.</param>
-    public WrappedBufferReadStream(WrappedBufferStream sourceBuffer, Func<bool>? stillOpen = null)
+    /// <param name="fromStart">True to read bytes already buffered, not only new ones.</param>
+    public WrappedBufferReadStream(WrappedBufferStream sourceBuffer, Func<bool>? stillOpen = null, bool fromStart = false)
     {
         _sourceBuffer = sourceBuffer;
         _stillOpen = stillOpen;
-        _initialReadHead = Math.Max(0, sourceBuffer.TotalBytesWritten - (sourceBuffer.BufferSize / 2));
+        _initialReadHead = fromStart ? 0 : sourceBuffer.TotalBytesWritten;
         ReadHead = _initialReadHead;
     }
 
@@ -91,8 +92,7 @@ public class WrappedBufferReadStream : Stream
 
         if (gap > _sourceBuffer.BufferSize)
         {
-            ReadHead = _sourceBuffer.TotalBytesWritten - (_sourceBuffer.BufferSize / 2);
-            gap = _sourceBuffer.TotalBytesWritten - ReadHead;
+            return 0;
         }
 
         // The number of bytes that can be copied.

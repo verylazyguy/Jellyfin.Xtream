@@ -14,6 +14,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 using System;
+using System.IO;
 using System.Threading.Tasks;
 using Jellyfin.Xtream.Service;
 using MediaBrowser.Controller.Entities;
@@ -42,7 +43,22 @@ public sealed class PlaybackSourceFilter(ILibraryManager library, ILogger<Playba
                     return;
                 }
 
+                if (!TryDetail(context.Request.Path.Value, out Guid detailId) || XtreamItem(detailId) is not BaseItem detail || !SeekableFile(detail))
+                {
+                    await nextContext().ConfigureAwait(false);
+                    return;
+                }
+
+                Stream original = context.Response.Body;
+                using MemoryStream buffer = new();
+                context.Response.Body = buffer;
                 await nextContext().ConfigureAwait(false);
+                buffer.Position = 0;
+                string body = await new StreamReader(buffer).ReadToEndAsync().ConfigureAwait(false);
+                body = body.Replace("\"CanDownload\":false", "\"CanDownload\":true", StringComparison.Ordinal);
+                context.Response.Body = original;
+                context.Response.ContentLength = System.Text.Encoding.UTF8.GetByteCount(body);
+                await context.Response.WriteAsync(body).ConfigureAwait(false);
             });
             next(app);
         };
@@ -57,6 +73,13 @@ public sealed class PlaybackSourceFilter(ILibraryManager library, ILogger<Playba
         }
 
         string[] parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (TryDownload(parts, out Guid downloadId) && XtreamItem(downloadId) is BaseItem download && SeekableFile(download))
+        {
+            context.Request.Path = "/Xtream/Play/" + download.ExternalId;
+            context.Request.QueryString = new QueryString("?download=1&name=" + Uri.EscapeDataString(download.Name));
+            return false;
+        }
+
         if (path.Contains("/PlaybackInfo", StringComparison.OrdinalIgnoreCase))
         {
             return await AnswerPlaybackInfoAsync(context, parts).ConfigureAwait(false);
@@ -107,16 +130,21 @@ public sealed class PlaybackSourceFilter(ILibraryManager library, ILogger<Playba
         }
 
         string play = PlayUrl(context, item);
+        if (item.ExternalId is not null && item.RunTimeTicks is long noted)
+        {
+            ChannelPlayback.NoteDuration(item.ExternalId, noted);
+        }
+
         string runtime = item.RunTimeTicks is long ticks
             ? "\"RunTimeTicks\":" + ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) + ","
             : string.Empty;
-        bool ios = play.Contains("/Hls/", StringComparison.Ordinal);
-        string flags = ios
-            ? "\"SupportsDirectPlay\":true,\"SupportsDirectStream\":false,\"SupportsTranscoding\":true,\"TranscodingUrl\":\"/Xtream/Hls/" + item.ExternalId + "/index.m3u8\",\"TranscodingSubProtocol\":\"hls\",\"TranscodingContainer\":\"ts\""
+        bool hls = play.Contains("/Hls/", StringComparison.Ordinal);
+        string flags = hls
+            ? "\"SupportsDirectPlay\":true,\"SupportsDirectStream\":false,\"SupportsTranscoding\":true,\"TranscodingUrl\":\"" + play + "\",\"TranscodingSubProtocol\":\"hls\",\"TranscodingContainer\":\"ts\""
             : "\"SupportsDirectPlay\":true,\"SupportsDirectStream\":true,\"SupportsTranscoding\":false";
         string json = "{\"MediaSources\":[{\"Id\":\"" + item.ExternalId
             + "\",\"Path\":\"" + play
-            + "\",\"Protocol\":\"Http\",\"Container\":\"" + Container(context) + "\",\"IsRemote\":true," + flags + ",\"RequiredHttpHeaders\":[],"
+            + "\",\"Protocol\":\"Http\",\"Container\":\"" + (hls ? "hls" : Container(context)) + "\",\"IsRemote\":true," + flags + ",\"RequiredHttpHeaders\":[],"
             + runtime
             + "\"MediaStreams\":[{\"Codec\":\"h264\",\"Type\":\"Video\",\"Index\":0,\"IsDefault\":true},{\"Codec\":\"aac\",\"Type\":\"Audio\",\"Index\":1,\"IsDefault\":true}]}],\"PlaySessionId\":\""
             + Guid.NewGuid().ToString("N") + "\"}";
@@ -137,8 +165,8 @@ public sealed class PlaybackSourceFilter(ILibraryManager library, ILogger<Playba
             && !agent.Contains("TV", StringComparison.OrdinalIgnoreCase)
             && !agent.Contains("Tizen", StringComparison.OrdinalIgnoreCase)
             && !agent.Contains("Web0S", StringComparison.OrdinalIgnoreCase);
-        string query = ios ? string.Empty : browser ? "?mp4=1" : string.Empty;
-        string path = ios ? "/Xtream/Hls/" + item.ExternalId + "/index.m3u8" : "/Xtream/Play/" + item.ExternalId + query;
+        string query = ios || !browser || SeekableFile(item) ? string.Empty : "?mp4=1";
+        string path = ios && !SeekableFile(item) ? "/Xtream/Hls/" + item.ExternalId + "/index.m3u8" : "/Xtream/Play/" + item.ExternalId + query;
         return $"//{context.Request.Host}{path}";
     }
 
@@ -171,6 +199,45 @@ public sealed class PlaybackSourceFilter(ILibraryManager library, ILogger<Playba
         }
 
         return null;
+    }
+
+    private static bool TryDownload(string[] parts, out Guid id)
+    {
+        if (parts.Length >= 3
+            && parts[^1].Equals("Download", StringComparison.OrdinalIgnoreCase)
+            && parts[^3].Equals("Items", StringComparison.OrdinalIgnoreCase)
+            && Guid.TryParse(parts[^2], out id))
+        {
+            return true;
+        }
+
+        id = Guid.Empty;
+        return false;
+    }
+
+    private static bool TryDetail(string? path, out Guid id)
+    {
+        id = Guid.Empty;
+        if (path is null)
+        {
+            return false;
+        }
+
+        string[] parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length >= 2
+            && parts[^2].Equals("Items", StringComparison.OrdinalIgnoreCase)
+            && Guid.TryParse(parts[^1], out id);
+    }
+
+    private static bool SeekableFile(BaseItem item)
+    {
+        if (item.ExternalId is null || !Guid.TryParse(item.ExternalId, out Guid guid))
+        {
+            return false;
+        }
+
+        StreamService.FromGuid(guid, out int prefix, out int _, out int _, out int _);
+        return prefix is StreamService.StreamPrefix or StreamService.EpisodePrefix;
     }
 
     private BaseItem? XtreamItem(Guid itemId)

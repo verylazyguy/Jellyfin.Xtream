@@ -124,6 +124,7 @@ public class VodChannel(ILogger<VodChannel> logger, IServerApplicationHost appHo
         MediaSourceInfo source = Plugin.Instance.StreamService.GetMediaSourceInfo(StreamType.Vod, stream.StreamId, stream.ContainerExtension);
         ChannelPlayback.UseLocalProxy(source, appHost, itemId);
         ChannelPlayback.Persist(appHost, itemId, "Xtream Video On-Demand", typeof(MediaBrowser.Controller.Entities.Movies.Movie), source);
+        ChannelPlayback.KeepPrefixSort(appHost, itemId, "Xtream Video On-Demand", typeof(MediaBrowser.Controller.Entities.Movies.Movie), parsedName.Title);
         ChannelItemInfo result = new()
         {
             ContentType = ChannelMediaContentType.Movie,
@@ -133,8 +134,8 @@ public class VodChannel(ILogger<VodChannel> logger, IServerApplicationHost appHo
             IsLiveStream = false,
             MediaSources = [source],
             MediaType = ChannelMediaType.Video,
-            Name = StreamService.StripServicePrefix(parsedName.Title),
-            RunTimeTicks = TimeSpan.TicksPerHour,
+            Name = parsedName.Title,
+
             Tags = new List<string>(parsedName.Tags),
             Type = ChannelItemType.Media,
             ProviderIds = { { XtreamVodProvider.ProviderName, stream.StreamId.ToString(CultureInfo.InvariantCulture) } },

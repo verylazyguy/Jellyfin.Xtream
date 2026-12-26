@@ -65,7 +65,11 @@ public class XtreamVodProvider(ILogger<VodChannel> logger, IProviderManager prov
 
             item.Overview ??= i.Plot;
             item.PremiereDate ??= i.ReleaseDate;
-            item.RunTimeTicks ??= i.DurationSecs * TimeSpan.TicksPerSecond;
+            if (i.DurationSecs is int seconds && seconds > 0)
+            {
+                item.RunTimeTicks = seconds * TimeSpan.TicksPerSecond;
+            }
+
             item.TotalBitrate ??= i.Bitrate;
 
             if (i.Genre is string genres)

@@ -41,6 +41,8 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Feed> Feeds = new(StringComparer.OrdinalIgnoreCase);
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> RecordingFiles = new(StringComparer.OrdinalIgnoreCase);
+
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Restream> Active = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly WrappedBufferStream _buffer;
@@ -94,6 +96,33 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
 
     /// <inheritdoc />
     public string UniqueId { get; init; }
+
+    /// <summary>
+    /// Closes every restream and shared feed this plugin opened.
+    /// </summary>
+    public static void StopAll()
+    {
+        foreach (Restream restream in Active.Values)
+        {
+            try
+            {
+                restream._tokenSource.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            restream.Dispose();
+        }
+
+        foreach (Feed feed in Feeds.Values)
+        {
+            feed.Stop();
+        }
+
+        Feeds.Clear();
+        Active.Clear();
+    }
 
     /// <inheritdoc />
     public Task Open(CancellationToken openCancellationToken)
@@ -150,6 +179,54 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
     }
 
     /// <summary>
+    /// Publishes the file a recording is writing so playback can read it.
+    /// </summary>
+    /// <param name="mediaSourceId">The media source id.</param>
+    /// <param name="path">The recording file, or null when the recording stops.</param>
+    public static void SetRecordingFile(string mediaSourceId, string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            RecordingFiles.TryRemove(mediaSourceId, out _);
+            return;
+        }
+
+        RecordingFiles[mediaSourceId] = path;
+    }
+
+    /// <summary>
+    /// Gets the recording file published for a channel or media source.
+    /// </summary>
+    /// <param name="key">The channel id or media source id.</param>
+    /// <param name="path">The recording file.</param>
+    /// <returns>True when a recording file is available.</returns>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Security", "CA3003:Review code for file path injection vulnerabilities", Justification = "The path is a recording file this plugin wrote, not a request path.")]
+    public static bool TryRecordingFile(string key, out string? path)
+    {
+        return RecordingFiles.TryGetValue(key, out path) && File.Exists(path);
+    }
+
+    /// <summary>
+    /// Stops playback from a recording file.
+    /// </summary>
+    /// <param name="path">The recording file.</param>
+    public static void ClearRecordingFile(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+
+        foreach (System.Collections.Generic.KeyValuePair<string, string> pair in RecordingFiles)
+        {
+            if (string.Equals(pair.Value, path, StringComparison.OrdinalIgnoreCase))
+            {
+                RecordingFiles.TryRemove(pair.Key, out _);
+            }
+        }
+    }
+
+    /// <summary>
     /// Returns a reader for an already open live stream, so a recording does not open a second connection.
     /// </summary>
     /// <param name="mediaSourceId">The media source id.</param>
@@ -171,7 +248,13 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
         }
 
         _logger.LogInformation("Opening restream {Count} for channel {ChannelId}.", ConsumerCount, MediaSource.Id);
-        return new WrappedBufferReadStream(_buffer);
+        if (RecordingFiles.TryGetValue(MediaSource.Id, out string? recording) && File.Exists(recording))
+        {
+            _logger.LogInformation("Restream {ChannelId} is reading recording {Path}", MediaSource.Id, recording);
+            return new GrowingFileStream(recording);
+        }
+
+        return new WrappedBufferReadStream(_buffer, null, true);
     }
 
     /// <summary>
@@ -222,7 +305,9 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
             return null;
         }
 
-        Feed created = new(panelUrl);
+        ConnectionLimit.Note(key, "upstream " + panelUrl[(panelUrl.LastIndexOf('/') + 1)..]);
+
+        Feed created = new(key, panelUrl);
         if (!Feeds.TryAdd(key, created))
         {
             created.Stop();
@@ -239,16 +324,27 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
     {
         private readonly WrappedBufferStream _buffer = new(64 * 1024 * 1024);
         private readonly CancellationTokenSource _cts = new();
+        private readonly byte[] _header = new byte[64 * 1024];
+        private readonly string _key;
         private int _refs;
+        private int _headerLength;
 
-        public Feed(string url)
+        public Feed(string key, string url)
         {
+            _key = key;
             _ = Run(url, _cts.Token);
         }
 
         public WrappedBufferStream Buffer => _buffer;
 
+        public int HeaderLength => Volatile.Read(ref _headerLength);
+
         public bool IsOpen => !_cts.IsCancellationRequested;
+
+        public void CopyHeader(byte[] destination, int destinationOffset, int sourceOffset, int count)
+        {
+            Array.Copy(_header, sourceOffset, destination, destinationOffset, count);
+        }
 
         public void Increment()
         {
@@ -284,8 +380,27 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
                     Stream input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
                     await using (input.ConfigureAwait(false))
                     {
-                        await input.CopyToAsync(_buffer, cancellationToken).ConfigureAwait(false);
+                        byte[] chunk = new byte[16 * 1024];
+                        while (true)
+                        {
+                            int n = await input.ReadAsync(chunk, cancellationToken).ConfigureAwait(false);
+                            if (n == 0)
+                            {
+                                break;
+                            }
+
+                            if (_headerLength < _header.Length)
+                            {
+                                int take = Math.Min(n, _header.Length - _headerLength);
+                                chunk.AsSpan(0, take).CopyTo(_header.AsSpan(_headerLength));
+                                Volatile.Write(ref _headerLength, _headerLength + take);
+                            }
+
+                            await _buffer.WriteAsync(chunk.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
+                        }
                     }
+
+                    break;
                 }
                 catch (OperationCanceledException)
                 {
@@ -303,17 +418,26 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
                     }
                 }
             }
+
+            Stop();
+            if (Feeds.TryRemove(_key, out _))
+            {
+                ConnectionLimit.Release(_key);
+            }
         }
     }
 
     private sealed class FeedStream : Stream
     {
+        private readonly Feed _feed;
         private readonly WrappedBufferReadStream _inner;
         private readonly string _key;
         private int _released;
+        private int _headerSent;
 
         public FeedStream(Feed feed, string key)
         {
+            _feed = feed;
             _inner = new WrappedBufferReadStream(feed.Buffer, () => feed.IsOpen);
             _key = key;
         }
@@ -340,6 +464,15 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
 
         public override int Read(byte[] buffer, int offset, int count)
         {
+            int headerLength = _feed.HeaderLength;
+            if (_headerSent < headerLength)
+            {
+                int take = Math.Min(count, headerLength - _headerSent);
+                _feed.CopyHeader(buffer, offset, _headerSent, take);
+                _headerSent += take;
+                return take;
+            }
+
             return _inner.Read(buffer, offset, count);
         }
 
@@ -368,6 +501,64 @@ public class Restream : ILiveStream, IDirectStreamProvider, IDisposable
                     feed.Stop();
                     ConnectionLimit.Release(_key);
                 }
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class GrowingFileStream : Stream
+    {
+        private readonly FileStream _file;
+        private readonly string _path;
+
+        public GrowingFileStream(string path)
+        {
+            _path = path;
+            _file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => _file.Length;
+
+        public override long Position
+        {
+            get => _file.Position;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int read = _file.Read(buffer, offset, count);
+            while (read == 0 && RecordingFiles.Values.Contains(_path))
+            {
+                Thread.Sleep(200);
+                read = _file.Read(buffer, offset, count);
+            }
+
+            return read;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _file.Dispose();
             }
 
             base.Dispose(disposing);

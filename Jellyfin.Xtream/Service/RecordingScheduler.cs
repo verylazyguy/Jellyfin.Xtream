@@ -85,11 +85,14 @@ public class RecordingScheduler : IDisposable
     /// <param name="timerId">The timer id.</param>
     public void CancelRecording(string timerId)
     {
-        if (_recordings.TryRemove(timerId, out CancellationTokenSource? cts))
+        if (_recordings.TryGetValue(timerId, out CancellationTokenSource? cts))
         {
             cts.Cancel();
-            cts.Dispose();
+            _logger.LogInformation("Xtream recording {TimerId} cancel requested", timerId);
+            return;
         }
+
+        _logger.LogWarning("Xtream recording {TimerId} was not running", timerId);
     }
 
     /// <summary>
@@ -260,7 +263,9 @@ public class RecordingScheduler : IDisposable
             string path = GetRecordingFilePath(info);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             info.RecordingPath = path;
-            _timerStore.UpsertTimer(info);
+            Restream.SetRecordingFile(source.Id, path);
+            ConnectionLimit.Note(source.Id, "recording " + info.Name);
+            Restream.SetRecordingFile(info.ChannelId, path);
             WriteRecordingNfo(info);
 
             _logger.LogInformation("Starting Xtream recording {Name} from {Url} to {Path}", info.Name, source.Path, path);
@@ -271,7 +276,7 @@ public class RecordingScheduler : IDisposable
             {
                 while (DateTime.UtcNow < endUtc && !cts.IsCancellationRequested)
                 {
-                    Stream? shared = Restream.OpenFeed(source.Id, source.Path);
+                    Stream? shared = Restream.SharedReader(source.Id) ?? Restream.OpenFeed(source.Id, source.Path);
                     if (shared is null)
                     {
                         _logger.LogWarning("Xtream recording {Name} refused: connection limit reached", info.Name);
@@ -295,7 +300,7 @@ public class RecordingScheduler : IDisposable
                     {
                         throw;
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (!cts.IsCancellationRequested)
                     {
                         _logger.LogWarning(ex, "Xtream recording {Name} interrupted; retrying the same file", info.Name);
                         mode = File.Exists(path) ? FileMode.Append : FileMode.Create;
@@ -329,6 +334,7 @@ public class RecordingScheduler : IDisposable
         }
         finally
         {
+            Restream.ClearRecordingFile(info.RecordingPath);
             if (info.Status == RecordingStatus.Completed && !string.IsNullOrEmpty(info.RecordingPath))
             {
                 ImportRecording(info);
@@ -492,12 +498,27 @@ public class RecordingScheduler : IDisposable
         if (disposing)
         {
             _runCts?.Cancel();
-            _runCts?.Dispose();
-            _httpClient.Dispose();
             foreach (CancellationTokenSource cts in _recordings.Values)
             {
-                cts.Dispose();
+                try
+                {
+                    cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
+
+            try
+            {
+                _loopTask?.Wait(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception)
+            {
+            }
+
+            _runCts?.Dispose();
+            _httpClient.Dispose();
         }
 
         _disposed = true;

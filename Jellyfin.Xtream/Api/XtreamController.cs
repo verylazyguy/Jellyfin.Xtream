@@ -84,16 +84,54 @@ public class XtreamController(IXtreamClient xtreamClient) : ControllerBase
     {
         Plugin plugin = Plugin.Instance;
         PlayerApi info = await xtreamClient.GetUserAndServerInfoAsync(plugin.Creds, cancellationToken).ConfigureAwait(false);
+        string open = Service.ConnectionLimit.Describe();
+        try
+        {
+            List<StreamInfo> streams = await xtreamClient.GetLiveStreamsAsync(plugin.Creds, cancellationToken).ConfigureAwait(false);
+            foreach (StreamInfo stream in streams)
+            {
+                string id = stream.StreamId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                string name = string.IsNullOrWhiteSpace(stream.Name) ? id : "#" + stream.Num.ToString(System.Globalization.CultureInfo.InvariantCulture) + " " + stream.Name;
+                open = open.Replace("upstream " + id + ".ts", "upstream " + name, StringComparison.Ordinal);
+                open = open.Replace("upstream " + id, "upstream " + name, StringComparison.Ordinal);
+            }
+        }
+        catch (Exception)
+        {
+        }
+
+        int extra = info.UserInfo.ActiveCons - Service.ConnectionLimit.HeldCount;
+        if (extra > 0)
+        {
+            open += " | panel still counts " + extra.ToString(System.Globalization.CultureInfo.InvariantCulture) + " connection(s) this plugin is not holding";
+        }
+
         return Ok(new ProviderTestResponse()
         {
-            ActiveConnections = Math.Max(info.UserInfo.ActiveCons, Service.ConnectionLimit.HeldCount),
+            ActiveConnections = info.UserInfo.ActiveCons,
             ExpiryDate = info.UserInfo.ExpDate,
             MaxConnections = info.UserInfo.MaxConnections,
             ServerTime = info.ServerInfo.TimeNow,
             ServerTimezone = info.ServerInfo.Timezone,
             Status = info.UserInfo.Status,
             SupportsMpegTs = info.UserInfo.AllowedOutputFormats.Contains("ts"),
+            OpenConnections = open,
         });
+    }
+
+    /// <summary>
+    /// Closes every provider connection this plugin is holding.
+    /// </summary>
+    /// <returns>The number of slots that were held.</returns>
+    [Authorize(Policy = "RequiresElevation")]
+    [HttpPost("CloseConnections")]
+    public ActionResult<int> CloseConnections()
+    {
+        int held = Service.ConnectionLimit.HeldCount;
+        XtreamPlayController.StopVodJobs();
+        Service.Restream.StopAll();
+        Service.ConnectionLimit.ReleaseAll();
+        return Ok(held);
     }
 
     /// <summary>

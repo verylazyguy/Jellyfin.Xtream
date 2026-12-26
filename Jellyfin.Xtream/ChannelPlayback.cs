@@ -14,9 +14,11 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Text.Json;
+using System.Threading;
 using Jellyfin.Xtream.Service;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
@@ -32,6 +34,32 @@ namespace Jellyfin.Xtream;
 /// </summary>
 public static class ChannelPlayback
 {
+    private static readonly ConcurrentDictionary<string, long> Durations = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Records the runtime used to build a seekable VOD playlist.
+    /// </summary>
+    /// <param name="id">The channel item id.</param>
+    /// <param name="ticks">The runtime in ticks.</param>
+    public static void NoteDuration(string id, long ticks)
+    {
+        if (ticks > 0)
+        {
+            Durations[id] = ticks;
+        }
+    }
+
+    /// <summary>
+    /// Gets a previously recorded runtime.
+    /// </summary>
+    /// <param name="id">The channel item id.</param>
+    /// <param name="ticks">The runtime in ticks.</param>
+    /// <returns>True when a runtime is known.</returns>
+    public static bool TryDuration(string id, out long ticks)
+    {
+        return Durations.TryGetValue(id, out ticks);
+    }
+
     /// <summary>
     /// Rewrites a media source to the local play endpoint.
     /// </summary>
@@ -70,9 +98,44 @@ public static class ChannelPlayback
         }
 
         item.Path = source.Path;
+        if (item is Video video && !video.IsShortcut)
+        {
+            video.IsShortcut = true;
+            video.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).GetAwaiter().GetResult();
+        }
+
         string path = Path.Combine(item.GetInternalMetadataPath(), "channelmediasourceinfos.json");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, JsonSerializer.Serialize(new[] { source }, Jellyfin.Extensions.Json.JsonDefaults.Options));
+    }
+
+    /// <summary>
+    /// Keeps a service prefix in the title and ignores it when sorting.
+    /// </summary>
+    /// <param name="appHost">The server host.</param>
+    /// <param name="externalId">The channel item id.</param>
+    /// <param name="channelName">The channel name used in the item id hash.</param>
+    /// <param name="itemType">The library item type.</param>
+    /// <param name="displayName">The title, including any service prefix.</param>
+    public static void KeepPrefixSort(IServerApplicationHost appHost, string externalId, string channelName, Type itemType, string displayName)
+    {
+        string sortName = StreamService.StripServicePrefix(displayName);
+        if (string.Equals(sortName, displayName, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        ILibraryManager library = appHost.Resolve<ILibraryManager>();
+        Guid internalId = library.GetNewItemId(externalId + channelName + "16", itemType);
+        if (library.GetItemById(internalId) is not BaseItem item
+            || (item.Name == displayName && item.ForcedSortName == sortName))
+        {
+            return;
+        }
+
+        item.Name = displayName;
+        item.ForcedSortName = sortName;
+        item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).GetAwaiter().GetResult();
     }
 
     /// <summary>
@@ -126,10 +189,15 @@ public static class ChannelPlayback
         string path = Path.Combine(item.GetInternalMetadataPath(), "channelmediasourceinfos.json");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, JsonSerializer.Serialize(new[] { source }, Jellyfin.Extensions.Json.JsonDefaults.Options));
-        if (item is Video video && !string.Equals(video.Path, play, StringComparison.Ordinal))
+        if (item is Video video)
         {
-            video.Path = play;
-            video.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+            video.IsShortcut = true;
+            if (!string.Equals(video.Path, play, StringComparison.Ordinal))
+            {
+                video.Path = play;
+            }
+
+            video.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).GetAwaiter().GetResult();
         }
 
         return true;

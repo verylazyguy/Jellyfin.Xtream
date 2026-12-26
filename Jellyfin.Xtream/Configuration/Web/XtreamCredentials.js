@@ -23,6 +23,7 @@ export default function (view) {
       const expiry = view.querySelector("#ProviderExpiry");
       const cons = view.querySelector("#ProviderConnections");
       const maxCons = view.querySelector("#ProviderMaxConnections");
+      const open = view.querySelector("#ProviderOpenConnections");
       const time = view.querySelector("#ProviderTime");
       const timezone = view.querySelector("#ProviderTimezone");
       const mpegTs = view.querySelector("#ProviderMpegTs");
@@ -32,6 +33,7 @@ export default function (view) {
         expiry.innerText = response.ExpiryDate;
         cons.innerText = response.ActiveConnections;
         maxCons.innerText = response.MaxConnections;
+        open.innerText = response.OpenConnections || "none";
         time.innerText = response.ServerTime;
         timezone.innerText = response.ServerTimezone;
         mpegTs.innerText = response.SupportsMpegTs;
@@ -40,11 +42,23 @@ export default function (view) {
         expiry.innerText = "";
         cons.innerText = "";
         maxCons.innerText = "";
+        open.innerText = "";
         time.innerText = "";
         timezone.innerText = "";
         mpegTs.innerText = "";
       });
     };
+    const close = view.querySelector("#CloseConnections");
+    close.addEventListener("click", () => {
+      close.disabled = true;
+      ApiClient.ajax({ type: "POST", url: ApiClient.getUrl("Xtream/CloseConnections") }).then(() => {
+        close.disabled = false;
+        reloadStatus();
+      }).catch(() => {
+        close.disabled = false;
+        reloadStatus();
+      });
+    });
     reloadStatus();
 
     view.querySelector('#UserAgentFromBrowser').addEventListener('click', (e) => {

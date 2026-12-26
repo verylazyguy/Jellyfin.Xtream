@@ -130,16 +130,18 @@ public class SeriesChannel(ILogger<SeriesChannel> logger, IServerApplicationHost
     private ChannelItemInfo CreateChannelItemInfo(Series series)
     {
         ParsedName parsedName = StreamService.ParseName(series.Name);
+        string itemId = StreamService.ToGuid(StreamService.SeriesPrefix, series.CategoryId, series.SeriesId, 0).ToString();
+        ChannelPlayback.KeepPrefixSort(appHost, itemId, "Xtream Series", typeof(MediaBrowser.Controller.Entities.TV.Series), parsedName.Title);
         return new ChannelItemInfo()
         {
             CommunityRating = (float)series.Rating5Based,
             DateModified = series.LastModified,
             FolderType = ChannelFolderType.Series,
             Genres = GetGenres(series.Genre),
-            Id = StreamService.ToGuid(StreamService.SeriesPrefix, series.CategoryId, series.SeriesId, 0).ToString(),
+            Id = itemId,
             ImageUrl = series.Cover,
-            Name = StreamService.StripServicePrefix(parsedName.Title),
-            SeriesName = StreamService.StripServicePrefix(parsedName.Title),
+            Name = parsedName.Title,
+            SeriesName = parsedName.Title,
             People = GetPeople(series.Cast),
             Tags = new List<string>(parsedName.Tags),
             Type = ChannelItemType.Folder,
@@ -172,7 +174,7 @@ public class SeriesChannel(ILogger<SeriesChannel> logger, IServerApplicationHost
         if (season != null)
         {
             ParsedName parsedName = StreamService.ParseName(season.Name);
-            name = StreamService.StripServicePrefix(parsedName.Title);
+            name = parsedName.Title;
             tags.AddRange(parsedName.Tags);
             created = season.AirDate;
             overview = season.Overview;
@@ -182,12 +184,14 @@ public class SeriesChannel(ILogger<SeriesChannel> logger, IServerApplicationHost
             }
         }
 
+        string itemId = StreamService.ToGuid(StreamService.SeasonPrefix, serie.CategoryId, seriesId, seasonId).ToString();
+        ChannelPlayback.KeepPrefixSort(appHost, itemId, "Xtream Series", typeof(MediaBrowser.Controller.Entities.TV.Season), name);
         return new()
         {
             DateCreated = created,
             FolderType = ChannelFolderType.Season,
             Genres = GetGenres(serie.Genre),
-            Id = StreamService.ToGuid(StreamService.SeasonPrefix, serie.CategoryId, seriesId, seasonId).ToString(),
+            Id = itemId,
             IndexNumber = seasonId,
             Name = name,
             Overview = overview,
